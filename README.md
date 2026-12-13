@@ -2,6 +2,56 @@
 
 Native macOS floating notification dialog and hook suite for **T3 Code** across **Antigravity**, **Claude**, and **Codex** threads.
 
+## Screenshots
+
+*Automatically adapts to GitHub's light and dark themes (matching macOS Light & Dark Mode).*
+
+### Response Ready & Inline Reply
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="50%">
+      <strong>Compact notification</strong><br /><br />
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/single-ready-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/single-ready-light.png" />
+        <img alt="Single thread response ready notification" src="docs/screenshots/single-ready-dark.png" width="480" />
+      </picture>
+    </td>
+    <td align="center" valign="top" width="50%">
+      <strong>Expanded message preview &amp; quick reply</strong><br /><br />
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/single-reply-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/single-reply-light.png" />
+        <img alt="Expanded notification showing last assistant message and inline reply composer" src="docs/screenshots/single-reply-dark.png" width="480" />
+      </picture>
+    </td>
+  </tr>
+</table>
+
+### Approval Prompts & Multiple Threads
+
+<table>
+  <tr>
+    <td align="center" valign="top" width="50%">
+      <strong>Approval needed</strong><br /><br />
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/single-approval-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/single-approval-light.png" />
+        <img alt="Approval needed notification showing pending command" src="docs/screenshots/single-approval-dark.png" width="480" />
+      </picture>
+    </td>
+    <td align="center" valign="top" width="50%">
+      <strong>Multiple waiting threads</strong><br /><br />
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/multi-threads-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/multi-threads-light.png" />
+        <img alt="Multi-thread notification panel across Codex, Claude, and Antigravity" src="docs/screenshots/multi-threads-dark.png" width="480" />
+      </picture>
+    </td>
+  </tr>
+</table>
+
 ## Features
 
 - **Unified centered floating panel** (AppKit `NSPanel`, `.nonactivatingPanel`, adaptive single- and multi-thread views)
