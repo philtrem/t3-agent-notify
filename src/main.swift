@@ -84,6 +84,10 @@ struct QueueItem: Codable, Equatable, Sendable {
     var lastMessage: String? = nil
     var waitingFor: String? = nil
     var provider: String? = nil
+    var snoozeUntil: TimeInterval? = nil
+    var isReminded: Bool? = nil
+
+    var isSnoozed: Bool { snoozeUntil != nil }
 }
 
 struct Preferences: Codable {
@@ -421,6 +425,9 @@ enum Store {
                 existing.waitingFor = opt.kind == .ready ? nil : (cleanWaitingFor ?? existing.waitingFor)
                 // Clear cached lastMessage on new event so background fetch refreshes it
                 existing.lastMessage = nil
+                // A fresh event for this thread wakes it from any prior snooze
+                existing.snoozeUntil = nil
+                existing.isReminded = nil
                 items[idx] = existing
             } else {
                 let fallbackTitle = cleanTitle ?? cleanSnippet ?? cleanProject ?? "T3 Code Thread"
@@ -434,7 +441,9 @@ enum Store {
                     titleResolved: cleanTitle != nil,
                     lastMessage: nil,
                     waitingFor: cleanWaitingFor,
-                    provider: opt.provider
+                    provider: opt.provider,
+                    snoozeUntil: nil,
+                    isReminded: nil
                 )
                 items.append(newItem)
             }
@@ -444,6 +453,34 @@ enum Store {
             let daemon = readDaemonPIDUnlocked()
             let activeDaemon = (daemon != nil && daemon != myPID) ? daemon : nil
             return (sortItems(items), activeDaemon)
+        }
+    }
+
+    static func activeItems(from items: [QueueItem]) -> [QueueItem] {
+        items.filter { $0.snoozeUntil == nil }
+    }
+
+    static func snoozedItems(from items: [QueueItem]) -> [QueueItem] {
+        items.filter { $0.snoozeUntil != nil }
+    }
+
+    static func clearActiveItemsKeepingSnoozed() -> [QueueItem] {
+        withLock {
+            let kept = loadQueueUnlocked().filter { $0.snoozeUntil != nil }
+            saveQueueUnlocked(kept)
+            return sortItems(kept)
+        }
+    }
+
+    static func snoozeActiveItems(until fireAt: TimeInterval) -> [QueueItem] {
+        withLock {
+            var items = loadQueueUnlocked()
+            for idx in items.indices where items[idx].snoozeUntil == nil {
+                items[idx].snoozeUntil = fireAt
+                items[idx].isReminded = nil
+            }
+            saveQueueUnlocked(items)
+            return sortItems(items)
         }
     }
 
@@ -3458,6 +3495,9 @@ final class ThreadRowView: NSView {
         ))
 
         var tailParts: [String] = []
+        if item.isReminded == true {
+            tailParts.append("Reminder")
+        }
         if item.kind != .ready, let wf = item.waitingFor, !wf.isEmpty,
            let shortWf = Store.sanitizeSingleLine(wf, maxLength: 44) {
             tailParts.append(shortWf)
@@ -4325,7 +4365,12 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     private var panel: FloatingDialogPanel?
     private var cardView: DialogCardView?
     private var snoozeTimer: Timer?
-    private var snoozeFireDate: Date?
+    private var nextSnoozeFireDate: Date?
+    private var isHidingForSnooze = false
+    private var hideGeneration: UInt64 = 0
+    private var isVerifyingSnoozeFire = false
+    private var hasDeferredMaturedReminders = false
+    private var snoozeVerifyGeneration: UInt64 = 0
     private var clockTimer: Timer?
     private var statusPollTimer: Timer?
     private var isReconcilingStatus = false
@@ -4366,9 +4411,22 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if !options.forceShow && (!isT3Running() || isT3Frontmost()) {
+        if !options.forceShow && !isT3Running() {
             Store.clearAllItems()
             Darwin.exit(0)
+        }
+
+        let initialItems: [QueueItem]
+        if !options.forceShow && isT3Frontmost() {
+            initialItems = Store.clearActiveItemsKeepingSnoozed()
+            if initialItems.isEmpty {
+                Darwin.exit(0)
+            }
+        } else {
+            initialItems = Store.withLock { Store.loadQueueUnlocked() }
+            if initialItems.isEmpty {
+                Darwin.exit(0)
+            }
         }
 
         installEditMenu()
@@ -4411,38 +4469,69 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        let items = Store.withLock { Store.loadQueueUnlocked() }
-        if items.isEmpty {
+        let allItems = Store.withLock { Store.loadQueueUnlocked() }
+        if allItems.isEmpty {
             terminateImmediately(clearQueue: false)
             return
         }
 
-        presentOrUpdatePanel(items: items, isReminder: false, animateEntrance: true, anchorTop: false)
-        enrichQueueInBackground(pruneRunningIfOlderThan: 5.0)
+        rescheduleNextSnoozeTimer(from: allItems)
+
+        let activeItems = Store.activeItems(from: allItems)
+        if !activeItems.isEmpty && (options.forceShow || !isT3Frontmost()) {
+            let allReminded = activeItems.allSatisfy { $0.isReminded == true }
+            presentOrUpdatePanel(items: activeItems, isReminder: allReminded, animateEntrance: true, anchorTop: false)
+            enrichQueueInBackground(pruneRunningIfOlderThan: 5.0)
+        }
     }
 
     private func handleQueueReloadSignal() {
         guard !isDismissing else { return }
-        let items = Store.withLock { Store.loadQueueUnlocked() }
-        if items.isEmpty {
+        let allItems = Store.withLock { Store.loadQueueUnlocked() }
+        if allItems.isEmpty {
             fadeOutAndExit(clearQueue: false)
             return
         }
 
         // Re-fetch messages for any newly updated items whose lastMessage was cleared
-        for item in items where item.lastMessage == nil {
+        for item in allItems where item.lastMessage == nil {
             loadedMessageIds.remove(item.id)
         }
 
-        let wasSnoozing = (snoozeTimer != nil)
-        if wasSnoozing {
-            snoozeTimer?.invalidate()
-            snoozeTimer = nil
-            snoozeFireDate = nil
-            isReminder = false
+        rescheduleNextSnoozeTimer(from: allItems)
+
+        let activeItems = Store.activeItems(from: allItems)
+        if activeItems.isEmpty {
+            if panel?.isVisible == true {
+                hidePanelAndKeepSnoozing(allItems: allItems)
+            } else {
+                currentItems = []
+            }
+            return
         }
 
-        presentOrUpdatePanel(items: items, isReminder: isReminder, animateEntrance: wasSnoozing, anchorTop: !wasSnoozing)
+        if !options.forceShow && !isT3Running() {
+            terminateImmediately(clearQueue: true)
+            return
+        }
+        if !options.forceShow && isT3Frontmost() {
+            // Clear any active items that raced with T3 Code activation so they don't ghost later,
+            // while keeping snoozed reminders intact.
+            dismissVisibleItems()
+            return
+        }
+
+        let panelActivelyVisible = (panel?.isVisible == true && !isHidingForSnooze)
+        hideGeneration &+= 1
+        isHidingForSnooze = false
+
+        let allReminded = activeItems.allSatisfy { $0.isReminded == true }
+        presentOrUpdatePanel(
+            items: activeItems,
+            isReminder: allReminded,
+            animateEntrance: !panelActivelyVisible,
+            anchorTop: panelActivelyVisible
+        )
         enrichQueueInBackground(pruneRunningIfOlderThan: 5.0)
     }
 
@@ -4464,13 +4553,13 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         if panel == nil {
             let card = DialogCardView(prefs: prefs)
             card.dismissButton.onClick = { [weak self] in
-                self?.fadeOutAndExit(clearQueue: true)
+                self?.dismissVisibleItems()
             }
             card.showAppButton.onClick = { [weak self] in
-                self?.focusT3CodeAndExit()
+                self?.focusT3CodeAndDismissVisible()
             }
             card.onOpenApp = { [weak self] in
-                self?.focusT3CodeAndExit()
+                self?.focusT3CodeAndDismissVisible()
             }
             card.onDismissItem = { [weak self] id in
                 self?.dismissSingleThread(id: id)
@@ -4517,8 +4606,8 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             p.isMovableByWindowBackground = true
             p.hidesOnDeactivate = false
             p.contentView = card
-            p.onEscape = { [weak self] in self?.fadeOutAndExit(clearQueue: true) }
-            p.onReturn = { [weak self] in self?.focusT3CodeAndExit() }
+            p.onEscape = { [weak self] in self?.dismissVisibleItems() }
+            p.onReturn = { [weak self] in self?.focusT3CodeAndDismissVisible() }
 
             self.cardView = card
             self.panel = p
@@ -4724,11 +4813,15 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                     if self.expandedThreadId == threadId {
                         self.expandedThreadId = nil
                     }
-                    let remaining = Store.removeItem(id: threadId)
-                    if remaining.isEmpty {
-                        self.fadeOutAndExit(clearQueue: true)
+                    let remainingAll = Store.removeItem(id: threadId)
+                    let remainingActive = Store.activeItems(from: remainingAll)
+                    if remainingAll.isEmpty {
+                        self.fadeOutAndExit(clearQueue: false)
+                    } else if remainingActive.isEmpty {
+                        self.hidePanelAndKeepSnoozing(allItems: remainingAll)
                     } else {
-                        self.presentOrUpdatePanel(items: remaining, isReminder: self.isReminder, animateEntrance: false, anchorTop: true)
+                        let allReminded = remainingActive.allSatisfy { $0.isReminded == true }
+                        self.presentOrUpdatePanel(items: remainingActive, isReminder: allReminded, animateEntrance: false, anchorTop: true)
                     }
                 } else {
                     let errMsg = result.error ?? "Couldn't send reply."
@@ -4749,11 +4842,15 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         draftsByThreadId.removeValue(forKey: id)
         errorByThreadId.removeValue(forKey: id)
         if expandedThreadId == id { expandedThreadId = nil }
-        let remaining = Store.removeItem(id: id)
-        if remaining.isEmpty {
-            fadeOutAndExit(clearQueue: true)
+        let remainingAll = Store.removeItem(id: id)
+        let remainingActive = Store.activeItems(from: remainingAll)
+        if remainingAll.isEmpty {
+            fadeOutAndExit(clearQueue: false)
+        } else if remainingActive.isEmpty {
+            hidePanelAndKeepSnoozing(allItems: remainingAll)
         } else {
-            presentOrUpdatePanel(items: remaining, isReminder: isReminder, animateEntrance: false, anchorTop: true)
+            let allReminded = remainingActive.allSatisfy { $0.isReminded == true }
+            presentOrUpdatePanel(items: remainingActive, isReminder: allReminded, animateEntrance: false, anchorTop: true)
         }
     }
 
@@ -4762,13 +4859,14 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         let forceShow = options.forceShow
         let previouslyObservedPending = sawPendingRequestIds
         let (snapshot, watchedMap) = Store.withLock { () -> ([QueueItem], [String: WatchedThread]) in
-            let q = Store.loadQueueUnlocked()
+            let q = Store.activeItems(from: Store.loadQueueUnlocked())
             let w = Store.loadWatchedUnlocked()
             var map: [String: WatchedThread] = [:]
             for entry in w { map[entry.id] = entry }
             return (q, map)
         }
         guard !snapshot.isEmpty else { return }
+        let snapshotUpdatedAt = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0.updatedAt) })
 
         Task.detached(priority: .utility) {
             let now = Date().timeIntervalSince1970
@@ -4882,11 +4980,13 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 if let k = r.upgradedKind { upgradedKinds[r.id] = k }
             }
 
-            let updated: [QueueItem]? = Store.withLock {
+            let updatedAll: [QueueItem]? = Store.withLock {
                 var current = Store.loadQueueUnlocked()
                 var changed = false
                 current.removeAll { item in
-                    if prunedIds.contains(item.id) {
+                    guard item.snoozeUntil == nil && prunedIds.contains(item.id) else { return false }
+                    let snapTime = snapshotUpdatedAt[item.id] ?? .infinity
+                    if item.updatedAt <= snapTime + 0.001 {
                         changed = true
                         return true
                     }
@@ -4894,28 +4994,31 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 }
                 for idx in current.indices {
                     let id = current[idx].id
+                    let isStaleForEvent = current[idx].updatedAt > (snapshotUpdatedAt[id] ?? .infinity) + 0.001
                     if let newTitle = resolvedTitles[id], current[idx].title != newTitle || !current[idx].titleResolved {
                         current[idx].title = newTitle
                         current[idx].titleResolved = true
                         changed = true
                     }
-                    if let newMsg = resolvedMessages[id], current[idx].lastMessage != newMsg {
-                        current[idx].lastMessage = newMsg
-                        changed = true
-                    } else if clearedMessageIds.contains(id), current[idx].lastMessage != nil {
-                        current[idx].lastMessage = nil
-                        changed = true
-                    }
-                    if let newWf = resolvedWaitingFor[id], current[idx].waitingFor != newWf {
-                        current[idx].waitingFor = newWf
-                        changed = true
+                    if !isStaleForEvent {
+                        if let newMsg = resolvedMessages[id], current[idx].lastMessage != newMsg {
+                            current[idx].lastMessage = newMsg
+                            changed = true
+                        } else if clearedMessageIds.contains(id), current[idx].lastMessage != nil {
+                            current[idx].lastMessage = nil
+                            changed = true
+                        }
+                        if let newWf = resolvedWaitingFor[id], current[idx].waitingFor != newWf {
+                            current[idx].waitingFor = newWf
+                            changed = true
+                        }
+                        if let newKind = upgradedKinds[id], current[idx].kind != newKind {
+                            current[idx].kind = newKind
+                            changed = true
+                        }
                     }
                     if let newProv = resolvedProviders[id], current[idx].provider != newProv {
                         current[idx].provider = newProv
-                        changed = true
-                    }
-                    if let newKind = upgradedKinds[id], current[idx].kind != newKind {
-                        current[idx].kind = newKind
                         changed = true
                     }
                 }
@@ -4935,13 +5038,19 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 self.sawPendingRequestIds.formUnion(finalObservedPendingIds)
                 self.sawPendingRequestIds.subtract(finalPrunedIds)
 
-                if let updated {
-                    if updated.isEmpty {
-                        self.fadeOutAndExit(clearQueue: true)
-                    } else if self.panel?.isVisible == true {
-                        self.presentOrUpdatePanel(items: updated, isReminder: self.isReminder, animateEntrance: false, anchorTop: true)
+                if let updatedAll {
+                    let updatedActive = Store.activeItems(from: updatedAll)
+                    if updatedAll.isEmpty {
+                        self.fadeOutAndExit(clearQueue: false)
+                    } else if updatedActive.isEmpty {
+                        if !self.isHidingForSnooze && self.panel?.isVisible == true {
+                            self.hidePanelAndKeepSnoozing(allItems: updatedAll)
+                        }
+                    } else if !self.isHidingForSnooze && self.panel?.isVisible == true {
+                        let allReminded = updatedActive.allSatisfy { $0.isReminded == true }
+                        self.presentOrUpdatePanel(items: updatedActive, isReminder: allReminded, animateEntrance: false, anchorTop: true)
                     }
-                } else if hadNewFetch, self.panel?.isVisible == true {
+                } else if hadNewFetch, !self.isHidingForSnooze, self.panel?.isVisible == true, !self.currentItems.isEmpty {
                     // Stop showing "Loading last message…" even if the thread had no assistant messages yet
                     self.presentOrUpdatePanel(items: self.currentItems, isReminder: self.isReminder, animateEntrance: false, anchorTop: true)
                 }
@@ -4950,13 +5059,14 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     }
 
     private func reconcileVisibleQueueInBackground() {
-        guard !isDismissing, !options.forceShow, panel?.isVisible == true, !isReconcilingStatus else { return }
-        let snapshot = Store.withLock { Store.loadQueueUnlocked() }
+        guard !isDismissing, !options.forceShow, !isHidingForSnooze, panel?.isVisible == true, !isReconcilingStatus else { return }
+        let snapshot = Store.withLock { Store.activeItems(from: Store.loadQueueUnlocked()) }
         guard !snapshot.isEmpty else { return }
 
         isReconcilingStatus = true
         let cliPath = options.t3CLIPath
         let previouslyObservedPending = sawPendingRequestIds
+        let snapshotUpdatedAt = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0.updatedAt) })
 
         Task.detached(priority: .utility) {
             let now = Date().timeIntervalSince1970
@@ -5018,16 +5128,23 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 if let k = r.upgradedKind { upgradedKinds[r.id] = k }
             }
 
-            let updated: [QueueItem]? = Store.withLock {
+            let updatedAll: [QueueItem]? = Store.withLock {
                 var current = Store.loadQueueUnlocked()
                 var changed = false
                 if !prunedIds.isEmpty {
                     let before = current.count
-                    current.removeAll { prunedIds.contains($0.id) }
+                    current.removeAll { item in
+                        guard item.snoozeUntil == nil && prunedIds.contains(item.id) else { return false }
+                        let snapTime = snapshotUpdatedAt[item.id] ?? .infinity
+                        return item.updatedAt <= snapTime + 0.001
+                    }
                     if current.count != before { changed = true }
                 }
-                for idx in current.indices {
-                    if let newKind = upgradedKinds[current[idx].id], current[idx].kind != newKind {
+                for idx in current.indices where current[idx].snoozeUntil == nil {
+                    let id = current[idx].id
+                    if let newKind = upgradedKinds[id],
+                       current[idx].kind != newKind,
+                       current[idx].updatedAt <= (snapshotUpdatedAt[id] ?? .infinity) + 0.001 {
                         current[idx].kind = newKind
                         changed = true
                     }
@@ -5047,11 +5164,17 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 self.sawPendingRequestIds.formUnion(finalObservedPendingIds)
                 self.sawPendingRequestIds.subtract(finalPrunedIds)
 
-                if let updated {
-                    if updated.isEmpty {
-                        self.fadeOutAndExit(clearQueue: true)
-                    } else if self.panel?.isVisible == true {
-                        self.presentOrUpdatePanel(items: updated, isReminder: self.isReminder, animateEntrance: false, anchorTop: true)
+                if let updatedAll {
+                    let updatedActive = Store.activeItems(from: updatedAll)
+                    if updatedAll.isEmpty {
+                        self.fadeOutAndExit(clearQueue: false)
+                    } else if updatedActive.isEmpty {
+                        if !self.isHidingForSnooze && self.panel?.isVisible == true {
+                            self.hidePanelAndKeepSnoozing(allItems: updatedAll)
+                        }
+                    } else if !self.isHidingForSnooze && self.panel?.isVisible == true {
+                        let allReminded = updatedActive.allSatisfy { $0.isReminded == true }
+                        self.presentOrUpdatePanel(items: updatedActive, isReminder: allReminded, animateEntrance: false, anchorTop: true)
                     }
                 }
             }
@@ -5081,16 +5204,40 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         statusPollTimer = nil
     }
 
-    private func scheduleSnooze(minutes: Int) {
-        snoozeTimer?.invalidate()
-        stopClockTimer()
-        let delay = TimeInterval(minutes * options.snoozeScaleSeconds)
-        snoozeFireDate = Date().addingTimeInterval(delay)
+    private static let snoozeMaturityTolerance: TimeInterval = 0.25
 
-        fadeOutPanel { [weak self] in
-            guard let self else { return }
-            self.panel?.orderOut(nil)
-            self.snoozeTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+    private func rescheduleNextSnoozeTimer(from allItems: [QueueItem]) {
+        snoozeTimer?.invalidate()
+        snoozeTimer = nil
+        nextSnoozeFireDate = nil
+
+        let now = Date().timeIntervalSince1970
+        let snoozed = Store.snoozedItems(from: allItems)
+        guard !snoozed.isEmpty else {
+            hasDeferredMaturedReminders = false
+            return
+        }
+
+        let matured = snoozed.filter { ($0.snoozeUntil ?? .infinity) <= now + Self.snoozeMaturityTolerance }
+        let future = snoozed.filter { ($0.snoozeUntil ?? 0) > now + Self.snoozeMaturityTolerance }
+
+        if !matured.isEmpty {
+            if !options.forceShow && isT3Frontmost() {
+                hasDeferredMaturedReminders = true
+            } else if !isVerifyingSnoozeFire {
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleSnoozeFired()
+                }
+            }
+        } else {
+            hasDeferredMaturedReminders = false
+        }
+
+        if let earliestFuture = future.compactMap(\.snoozeUntil).min() {
+            let fireDate = Date(timeIntervalSince1970: earliestFuture)
+            nextSnoozeFireDate = fireDate
+            let delay = max(0.05, fireDate.timeIntervalSinceNow)
+            snoozeTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
                 Task { @MainActor in
                     self?.handleSnoozeFired()
                 }
@@ -5098,38 +5245,213 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func hidePanelAndKeepSnoozing(allItems: [QueueItem]) {
+        stopClockTimer()
+        currentItems = []
+        isReminder = false
+        expandedThreadId = nil
+
+        rescheduleNextSnoozeTimer(from: allItems)
+
+        guard let panel, panel.isVisible else {
+            isHidingForSnooze = false
+            return
+        }
+        guard !isHidingForSnooze else { return }
+        hideGeneration &+= 1
+        let gen = hideGeneration
+        isHidingForSnooze = true
+
+        fadeOutPanel { [weak self] in
+            guard let self, !self.isDismissing, self.isHidingForSnooze, self.hideGeneration == gen else {
+                return
+            }
+            self.isHidingForSnooze = false
+            self.panel?.orderOut(nil)
+        }
+    }
+
+    private func dismissVisibleItems() {
+        guard !isDismissing else { return }
+        for item in currentItems {
+            draftsByThreadId.removeValue(forKey: item.id)
+            errorByThreadId.removeValue(forKey: item.id)
+        }
+        let remaining = Store.clearActiveItemsKeepingSnoozed()
+        if remaining.isEmpty {
+            fadeOutAndExit(clearQueue: false)
+        } else {
+            hidePanelAndKeepSnoozing(allItems: remaining)
+        }
+    }
+
+    private func scheduleSnooze(minutes: Int) {
+        guard !isDismissing else { return }
+        let delay = TimeInterval(minutes * options.snoozeScaleSeconds)
+        let fireAt = Date().timeIntervalSince1970 + delay
+        let allItems = Store.snoozeActiveItems(until: fireAt)
+        if allItems.isEmpty {
+            fadeOutAndExit(clearQueue: false)
+        } else {
+            hidePanelAndKeepSnoozing(allItems: allItems)
+        }
+    }
+
+    private func promoteMaturedReminders(
+        maturedIds: Set<String>,
+        prunedIds: Set<String>,
+        upgradedKinds: [String: AlertKind],
+        snapshotUpdatedAt: [String: TimeInterval]
+    ) -> [QueueItem] {
+        let now = Date().timeIntervalSince1970
+        return Store.withLock {
+            var current = Store.loadQueueUnlocked()
+            current.removeAll { item in
+                guard prunedIds.contains(item.id) else { return false }
+                let snapTime = snapshotUpdatedAt[item.id] ?? .infinity
+                return item.updatedAt <= snapTime + 0.001
+            }
+            for idx in current.indices {
+                let id = current[idx].id
+                guard maturedIds.contains(id) else { continue }
+                let snapTime = snapshotUpdatedAt[id] ?? .infinity
+                guard current[idx].updatedAt <= snapTime + 0.001 else { continue }
+                if let until = current[idx].snoozeUntil, until <= now + Self.snoozeMaturityTolerance {
+                    current[idx].snoozeUntil = nil
+                    current[idx].isReminded = true
+                    if let newKind = upgradedKinds[id] {
+                        current[idx].kind = newKind
+                    }
+                }
+            }
+            Store.saveQueueUnlocked(current)
+            return Store.sortItems(current)
+        }
+    }
+
+    private func pruneMaturedOnly(
+        prunedIds: Set<String>,
+        upgradedKinds: [String: AlertKind],
+        snapshotUpdatedAt: [String: TimeInterval]
+    ) -> [QueueItem] {
+        return Store.withLock {
+            var current = Store.loadQueueUnlocked()
+            current.removeAll { item in
+                guard prunedIds.contains(item.id) else { return false }
+                let snapTime = snapshotUpdatedAt[item.id] ?? .infinity
+                return item.updatedAt <= snapTime + 0.001
+            }
+            for idx in current.indices {
+                let id = current[idx].id
+                if let newKind = upgradedKinds[id],
+                   current[idx].updatedAt <= (snapshotUpdatedAt[id] ?? .infinity) + 0.001 {
+                    current[idx].kind = newKind
+                }
+            }
+            Store.saveQueueUnlocked(current)
+            return Store.sortItems(current)
+        }
+    }
+
+    private func applyPromotedReminders(allItems: [QueueItem], playSoundIfVisible: Bool) {
+        if allItems.isEmpty {
+            fadeOutAndExit(clearQueue: false)
+            return
+        }
+        rescheduleNextSnoozeTimer(from: allItems)
+
+        let activeItems = Store.activeItems(from: allItems)
+        if activeItems.isEmpty {
+            if panel?.isVisible == true {
+                hidePanelAndKeepSnoozing(allItems: allItems)
+            } else {
+                currentItems = []
+            }
+            return
+        }
+
+        let panelActivelyVisible = (panel?.isVisible == true && !isHidingForSnooze)
+        hideGeneration &+= 1
+        isHidingForSnooze = false
+
+        let allReminded = activeItems.allSatisfy { $0.isReminded == true }
+        presentOrUpdatePanel(
+            items: activeItems,
+            isReminder: allReminded,
+            animateEntrance: !panelActivelyVisible,
+            anchorTop: panelActivelyVisible
+        )
+        if panelActivelyVisible && playSoundIfVisible,
+           let soundName = options.soundName,
+           let sound = NSSound(named: NSSound.Name(soundName)) {
+            sound.play()
+        }
+        enrichQueueInBackground(pruneRunningIfOlderThan: 0)
+    }
+
     private func handleSnoozeFired() {
+        guard !isDismissing, !isVerifyingSnoozeFire else { return }
         snoozeTimer?.invalidate()
         snoozeTimer = nil
-        snoozeFireDate = nil
+        nextSnoozeFireDate = nil
 
-        if !options.forceShow && (!isT3Running() || isT3Frontmost()) {
+        if !options.forceShow && !isT3Running() {
             terminateImmediately(clearQueue: true)
             return
         }
 
-        let items = Store.withLock { Store.loadQueueUnlocked() }
-        if items.isEmpty {
+        let now = Date().timeIntervalSince1970
+        let allItems = Store.withLock { Store.loadQueueUnlocked() }
+        if allItems.isEmpty {
             terminateImmediately(clearQueue: false)
             return
         }
 
-        if options.forceShow {
-            presentOrUpdatePanel(items: items, isReminder: true, animateEntrance: true, anchorTop: false)
-            enrichQueueInBackground(pruneRunningIfOlderThan: 0)
+        let matured = allItems.filter { item in
+            guard let until = item.snoozeUntil else { return false }
+            return until <= now + Self.snoozeMaturityTolerance
+        }
+
+        if matured.isEmpty {
+            rescheduleNextSnoozeTimer(from: allItems)
             return
         }
 
-        // Verify queued threads BEFORE re-showing the reminder panel so resumed/settled threads never flash.
+        if !options.forceShow && isT3Frontmost() {
+            hasDeferredMaturedReminders = true
+            rescheduleNextSnoozeTimer(from: allItems)
+            return
+        }
+
+        hasDeferredMaturedReminders = false
+
+        if options.forceShow {
+            let updatedAll = promoteMaturedReminders(
+                maturedIds: Set(matured.map(\.id)),
+                prunedIds: [],
+                upgradedKinds: [:],
+                snapshotUpdatedAt: Dictionary(uniqueKeysWithValues: matured.map { ($0.id, $0.updatedAt) })
+            )
+            applyPromotedReminders(allItems: updatedAll, playSoundIfVisible: true)
+            return
+        }
+
+        // Verify matured snoozed threads BEFORE showing/stacking them so resumed/settled threads never flash.
+        snoozeVerifyGeneration &+= 1
+        let verifyGen = snoozeVerifyGeneration
+        isVerifyingSnoozeFire = true
         let cliPath = options.t3CLIPath
         let previouslyObservedPending = sawPendingRequestIds
+        let maturedIds = Set(matured.map(\.id))
+        let snapshotUpdatedAt = Dictionary(uniqueKeysWithValues: matured.map { ($0.id, $0.updatedAt) })
+
         Task.detached(priority: .userInitiated) {
             var prunedIds = Set<String>()
             var upgradedKinds: [String: AlertKind] = [:]
             var observedPendingIds = Set<String>()
 
             await withTaskGroup(of: (String, Bool, AlertKind?, Bool).self) { group in
-                for item in items {
+                for item in matured {
                     let hadObservedPending = previouslyObservedPending.contains(item.id)
                     group.addTask {
                         guard let info = fetchT3ThreadInfo(threadId: item.id, cliPath: cliPath) else {
@@ -5156,40 +5478,52 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 }
             }
 
-            let surviving: [QueueItem] = Store.withLock {
-                var current = Store.loadQueueUnlocked()
-                current.removeAll { prunedIds.contains($0.id) }
-                for idx in current.indices {
-                    if let newKind = upgradedKinds[current[idx].id] {
-                        current[idx].kind = newKind
-                    }
-                }
-                Store.saveQueueUnlocked(current)
-                return Store.sortItems(current)
-            }
-
             let finalObservedPendingIds = observedPendingIds
             let finalPrunedIds = prunedIds
+            let finalUpgradedKinds = upgradedKinds
 
             await MainActor.run { [weak self] in
                 guard let self, !self.isDismissing else { return }
+                if self.snoozeVerifyGeneration == verifyGen {
+                    self.isVerifyingSnoozeFire = false
+                }
                 self.sawPendingRequestIds.formUnion(finalObservedPendingIds)
                 self.sawPendingRequestIds.subtract(finalPrunedIds)
-                if !self.isT3Running() || self.isT3Frontmost() {
+
+                if !self.isT3Running() {
                     self.terminateImmediately(clearQueue: true)
                     return
                 }
-                if surviving.isEmpty {
-                    self.terminateImmediately(clearQueue: false)
+
+                if self.isT3Frontmost() {
+                    let remaining = self.pruneMaturedOnly(
+                        prunedIds: finalPrunedIds,
+                        upgradedKinds: finalUpgradedKinds,
+                        snapshotUpdatedAt: snapshotUpdatedAt
+                    )
+                    if remaining.isEmpty {
+                        self.terminateImmediately(clearQueue: false)
+                        return
+                    }
+                    if Store.snoozedItems(from: remaining).contains(where: { ($0.snoozeUntil ?? .infinity) <= Date().timeIntervalSince1970 + Self.snoozeMaturityTolerance }) {
+                        self.hasDeferredMaturedReminders = true
+                    }
+                    self.rescheduleNextSnoozeTimer(from: remaining)
                     return
                 }
-                self.presentOrUpdatePanel(items: surviving, isReminder: true, animateEntrance: true, anchorTop: false)
-                self.enrichQueueInBackground(pruneRunningIfOlderThan: 0)
+
+                let updatedAll = self.promoteMaturedReminders(
+                    maturedIds: maturedIds,
+                    prunedIds: finalPrunedIds,
+                    upgradedKinds: finalUpgradedKinds,
+                    snapshotUpdatedAt: snapshotUpdatedAt
+                )
+                self.applyPromotedReminders(allItems: updatedAll, playSoundIfVisible: true)
             }
         }
     }
 
-    private func focusT3CodeAndExit() {
+    private func focusT3CodeAndDismissVisible() {
         if let app = NSRunningApplication.runningApplications(withBundleIdentifier: kT3BundleId).first {
             app.unhide()
             app.activate(options: [.activateAllWindows])
@@ -5199,7 +5533,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         proc.arguments = ["-b", kT3BundleId]
         try? proc.run()
 
-        fadeOutAndExit(clearQueue: true)
+        dismissVisibleItems()
     }
 
     private func fadeOutPanel(completion: @escaping @MainActor () -> Void) {
@@ -5223,8 +5557,14 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     private func fadeOutAndExit(clearQueue: Bool) {
         guard !isDismissing else { return }
         isDismissing = true
+        hideGeneration &+= 1
+        snoozeVerifyGeneration &+= 1
         snoozeTimer?.invalidate()
         snoozeTimer = nil
+        nextSnoozeFireDate = nil
+        isHidingForSnooze = false
+        isVerifyingSnoozeFire = false
+        hasDeferredMaturedReminders = false
         stopClockTimer()
         if clearQueue {
             Store.clearAllItems()
@@ -5240,8 +5580,14 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     }
 
     private func terminateImmediately(clearQueue: Bool) {
+        hideGeneration &+= 1
+        snoozeVerifyGeneration &+= 1
         snoozeTimer?.invalidate()
         snoozeTimer = nil
+        nextSnoozeFireDate = nil
+        isHidingForSnooze = false
+        isVerifyingSnoozeFire = false
+        hasDeferredMaturedReminders = false
         stopClockTimer()
         panel?.orderOut(nil)
         if clearQueue {
@@ -5261,9 +5607,12 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
 
     @objc private func handleAppActivated(_ note: Notification) {
         guard !options.forceShow else { return }
-        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           app.bundleIdentifier == kT3BundleId {
-            fadeOutAndExit(clearQueue: true)
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        if app.bundleIdentifier == kT3BundleId {
+            dismissVisibleItems()
+        } else if hasDeferredMaturedReminders {
+            hasDeferredMaturedReminders = false
+            handleSnoozeFired()
         }
     }
 
@@ -5276,18 +5625,13 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleSystemWake(_ note: Notification) {
-        guard let fireDate = snoozeFireDate else { return }
-        let remaining = fireDate.timeIntervalSinceNow
-        snoozeTimer?.invalidate()
-        if remaining <= 1 {
-            handleSnoozeFired()
-        } else {
-            snoozeTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
-                Task { @MainActor in
-                    self?.handleSnoozeFired()
-                }
-            }
+        guard !isDismissing else { return }
+        let allItems = Store.withLock { Store.loadQueueUnlocked() }
+        if allItems.isEmpty {
+            terminateImmediately(clearQueue: false)
+            return
         }
+        rescheduleNextSnoozeTimer(from: allItems)
     }
 }
 
