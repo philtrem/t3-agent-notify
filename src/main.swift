@@ -1957,42 +1957,32 @@ extension NSView {
 
 enum NeutralButtonPalette {
     // Action-bar secondary controls (Settings, Sound, Remind):
-    // Pure neutral grays (zero color cast) with unbroken 1pt borders.
-    // Dark mode hovers darker (subtle dark black); Light mode hovers subtle light gray.
+    // Translucent native-matching fills with unbroken 1pt CoreGraphics borders.
     static func actionFill(dark: Bool, hovered: Bool, pressed: Bool, muted: Bool = false) -> NSColor {
-        if dark {
-            if pressed {
-                return NSColor(white: 0.095, alpha: 0.94)
-            } else if hovered {
-                return NSColor(white: 0.135, alpha: 0.90)
-            } else if muted {
-                return NSColor(white: 0.175, alpha: 0.75)
-            } else {
-                return NSColor(white: 0.215, alpha: 0.86)
-            }
+        let baseColor: NSColor = dark ? .white : .black
+        let alpha: CGFloat
+        if pressed {
+            alpha = dark ? 0.22 : 0.15
+        } else if hovered {
+            alpha = dark ? 0.16 : 0.10
+        } else if muted {
+            alpha = dark ? 0.045 : 0.025
         } else {
-            if pressed {
-                return NSColor(white: 0.865, alpha: 1.0)
-            } else if hovered {
-                return NSColor(white: 0.915, alpha: 1.0)
-            } else if muted {
-                return NSColor(white: 0.960, alpha: 1.0)
-            } else {
-                return .white
-            }
+            alpha = dark ? 0.095 : 0.055
         }
+        return baseColor.withAlphaComponent(alpha)
     }
 
     static func actionSegmentHoverFill(dark: Bool) -> NSColor {
         dark
-            ? NSColor(white: 0.135, alpha: 0.90)
-            : NSColor(white: 0.915, alpha: 1.0)
+            ? NSColor.white.withAlphaComponent(0.08)
+            : NSColor.black.withAlphaComponent(0.055)
     }
 
     static func actionSegmentPressFill(dark: Bool) -> NSColor {
         dark
-            ? NSColor(white: 0.095, alpha: 0.94)
-            : NSColor(white: 0.865, alpha: 1.0)
+            ? NSColor.white.withAlphaComponent(0.15)
+            : NSColor.black.withAlphaComponent(0.11)
     }
 
     static func actionBorder(dark: Bool, hovered: Bool, pressed: Bool, muted: Bool = false) -> NSColor {
@@ -2060,8 +2050,8 @@ enum NeutralButtonPalette {
 
     static func divider(dark: Bool) -> NSColor {
         dark
-            ? NSColor(white: 1.0, alpha: 0.12)
-            : NSColor(white: 0.0, alpha: 0.11)
+            ? NSColor.white.withAlphaComponent(0.16)
+            : NSColor.black.withAlphaComponent(0.12)
     }
 
     static func iconColor(dark: Bool, active: Bool, muted: Bool = false) -> NSColor {
@@ -2536,9 +2526,9 @@ final class SplitRemindButton: NSView {
                 chevronSegment.layer?.backgroundColor = NSColor.clear.cgColor
             }
 
-            iconView.contentTintColor = NeutralButtonPalette.iconColor(dark: dark, active: hoveredSegment == .main || pressedSegment == .main)
-            titleLabel.textColor = NeutralButtonPalette.iconColor(dark: dark, active: hoveredSegment == .main || pressedSegment == .main)
-            chevronView.contentTintColor = NeutralButtonPalette.iconColor(dark: dark, active: hoveredSegment == .chevron || pressedSegment == .chevron || menuOpen)
+            iconView.contentTintColor = (hoveredSegment == .main || pressedSegment == .main) ? .labelColor : .secondaryLabelColor
+            titleLabel.textColor = .labelColor
+            chevronView.contentTintColor = (hoveredSegment == .chevron || pressedSegment == .chevron || menuOpen) ? .labelColor : .secondaryLabelColor
         }
     }
 }
@@ -2902,7 +2892,6 @@ final class SoundToggleButton: NSView {
     }
 
     private func updateAppearance() {
-        let dark = isDarkMode
         let symbolName = isSoundEnabled ? "bell.fill" : "bell.slash"
         let label = isSoundEnabled
             ? "Mute notification sound (\(selectedSoundName))"
@@ -2918,13 +2907,12 @@ final class SoundToggleButton: NSView {
                 iconView.image = img.withSymbolConfiguration(cfg)
             }
 
-            let active = isPressed || menuOpen
-            let muted = !isSoundEnabled
-            iconView.contentTintColor = NeutralButtonPalette.iconColor(
-                dark: dark,
-                active: isHovered || active,
-                muted: muted
-            )
+            let active = isHovered || isPressed || menuOpen
+            if isSoundEnabled {
+                iconView.contentTintColor = active ? .labelColor : .secondaryLabelColor
+            } else {
+                iconView.contentTintColor = active ? .secondaryLabelColor : .tertiaryLabelColor
+            }
         }
         needsDisplay = true
     }
@@ -3169,7 +3157,6 @@ final class SettingsButton: NSView {
     }
 
     private func updateAppearance() {
-        let dark = isDarkMode
         let label = "Notification settings"
         setAccessibilityLabel(label)
         if isIdleNotifyEnabled {
@@ -3184,11 +3171,8 @@ final class SettingsButton: NSView {
                 iconView.image = img.withSymbolConfiguration(cfg)
             }
 
-            let active = isPressed || menuOpen
-            iconView.contentTintColor = NeutralButtonPalette.iconColor(
-                dark: dark,
-                active: isHovered || active
-            )
+            let active = isHovered || isPressed || menuOpen
+            iconView.contentTintColor = active ? .labelColor : .secondaryLabelColor
         }
         needsDisplay = true
     }
