@@ -50,6 +50,7 @@
 | **Approvals** | **Live Approval Monitor** | Background `--monitor` watches active runs for pending approvals (`pendingRequestCount > 0`) and clears them automatically once resolved. |
 | **Flow** | **Inline Preview & Quick Reply** | Collapsed by default; expand any ready or input-needed thread to read the latest assistant message (with lightweight Markdown formatting) and reply directly via `t3 thread send`. |
 | **Snooze** | **Per-Thread Reminders** | `Remind in 2 / 5 / 15 / 30 min` (saved in `~/.config/agent-notify/prefs.json`). Each thread keeps its own countdown, survives switching to T3 Code or dismissing other threads, auto-clears if resumed/settled/archived, defers while T3 Code is frontmost, and stacks back into any open dialog when it fires. |
+| **Sound** | **Notification Bell & Mute Toggle** | Plays the native macOS `Glass` chime on alert entrance, stacked arrivals, and reminder wakes (with cooldown). Click the bell button in the action bar to mute/unmute, or right-click it to switch and preview system sounds (persisted in `~/.config/agent-notify/prefs.json`). |
 | **Polish** | **First-Click Responsiveness** | `acceptsFirstMouse` and pass-through border chrome ensure every button responds on the very first click even while another app has focus. |
 
 ---
@@ -122,7 +123,7 @@ This compiles the native binary to `~/.local/bin/agent-notify` and symlinks `foc
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `AGENT_NOTIFY_SOUND` | *(silent)* | macOS system sound name (e.g. `Pop`, `Glass`, `Ping`) played on dialog entrance or reminder wake |
+| `AGENT_NOTIFY_SOUND` | `Glass` | macOS system sound name (e.g. `Glass`, `Pop`, `Tink`, `Ping`) or `off`/`none` to force silent (in-dialog bell toggles & persists in `~/.config/agent-notify/prefs.json`) |
 | `AGENT_NOTIFY_DEBOUNCE` | `2` | Per-thread+kind debounce window in seconds |
 | `AGENT_NOTIFY_BIN` | `~/.local/bin/agent-notify` | Custom path to the compiled binary |
 | `T3CODE_CLI_PATH` | `~/.t3/bin/t3` | Custom path to the T3 Code CLI |

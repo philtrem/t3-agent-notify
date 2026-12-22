@@ -16,6 +16,8 @@ let kDefaultT3CLIPath = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".t3/bin/t3").path
 let kDefaultNotifyBinPath = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".local/bin/agent-notify").path
+let kDefaultSoundName = "Glass"
+let kSoundDisableValues: Set<String> = ["none", "off", "false", "0", "silent", "mute"]
 let kStaleItemTTL: TimeInterval = 24 * 60 * 60
 let kMaxWatchTTL: TimeInterval = 2 * 60 * 60
 let kActiveRunStatuses: Set<String> = ["running", "preparing", "queued", "starting"]
@@ -92,8 +94,65 @@ struct QueueItem: Codable, Equatable, Sendable {
 
 struct Preferences: Codable {
     var remindMinutes: Int = 5
+    var soundEnabled: Bool = true
+    var soundName: String = kDefaultSoundName
 
     static let allowedMinutes: [Int] = [2, 5, 15, 30]
+    static let preferredSoundOrder: [String] = [
+        "Glass", "Pop", "Tink", "Ping", "Hero", "Submarine", "Purr", "Bottle",
+        "Blow", "Basso", "Frog", "Funk", "Morse", "Sosumi",
+    ]
+
+    static func availableSystemSounds() -> [String] {
+        let fm = FileManager.default
+        let dirs = [
+            "/System/Library/Sounds",
+            (NSHomeDirectory() as NSString).appendingPathComponent("Library/Sounds"),
+        ]
+        let allowedExts: Set<String> = ["aiff", "aif", "wav", "caf", "m4a", "mp3"]
+        var found = Set<String>()
+        for dir in dirs {
+            if let entries = try? fm.contentsOfDirectory(atPath: dir) {
+                for entry in entries {
+                    let ext = (entry as NSString).pathExtension.lowercased()
+                    guard allowedExts.contains(ext) else { continue }
+                    let base = (entry as NSString).deletingPathExtension
+                    if !base.isEmpty { found.insert(base) }
+                }
+            }
+        }
+        guard !found.isEmpty else { return preferredSoundOrder }
+        let ordered = preferredSoundOrder.filter { found.contains($0) }
+        let extras = found.subtracting(ordered).sorted()
+        return ordered + extras
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case remindMinutes
+        case soundEnabled
+        case soundName
+    }
+
+    init(
+        remindMinutes: Int = 5,
+        soundEnabled: Bool = true,
+        soundName: String = kDefaultSoundName
+    ) {
+        self.remindMinutes = Self.allowedMinutes.contains(remindMinutes) ? remindMinutes : 5
+        self.soundEnabled = soundEnabled
+        let trimmed = soundName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.soundName = trimmed.isEmpty ? kDefaultSoundName : trimmed
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let mins = try c.decodeIfPresent(Int.self, forKey: .remindMinutes) ?? 5
+        self.remindMinutes = Self.allowedMinutes.contains(mins) ? mins : 5
+        self.soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? true
+        let rawSound = try c.decodeIfPresent(String.self, forKey: .soundName)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.soundName = rawSound.isEmpty ? kDefaultSoundName : rawSound
+    }
 
     static var fileURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -104,8 +163,7 @@ struct Preferences: Codable {
 
     static func load() -> Preferences {
         guard let data = try? Data(contentsOf: fileURL),
-              let prefs = try? JSONDecoder().decode(Preferences.self, from: data),
-              allowedMinutes.contains(prefs.remindMinutes) else {
+              let prefs = try? JSONDecoder().decode(Preferences.self, from: data) else {
             return Preferences()
         }
         return prefs
@@ -143,6 +201,7 @@ struct CLIOptions {
     var provider: String? = nil
     var kind: AlertKind = .ready
     var soundName: String? = nil
+    var disableSound: Bool = false
     var t3CLIPath: String = ProcessInfo.processInfo.environment["T3CODE_CLI_PATH"] ?? kDefaultT3CLIPath
     var snoozeScaleSeconds: Int = 60
 
@@ -192,7 +251,19 @@ struct CLIOptions {
             case "--kind":
                 if let v = nextValue(), let k = AlertKind(rawValue: v) { opt.kind = k }
             case "--sound":
-                if let v = nextValue(), !v.isEmpty { opt.soundName = v }
+                if let v = nextValue() {
+                    let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if kSoundDisableValues.contains(trimmed.lowercased()) {
+                        opt.disableSound = true
+                        opt.soundName = nil
+                    } else if !trimmed.isEmpty {
+                        opt.disableSound = false
+                        opt.soundName = trimmed
+                    }
+                }
+            case "--no-sound":
+                opt.disableSound = true
+                opt.soundName = nil
             case "--t3-cli":
                 if let v = nextValue(), !v.isEmpty { opt.t3CLIPath = v }
             case "--snooze-unit-seconds":
@@ -827,7 +898,9 @@ func runApprovalMonitorLoop(opt: CLIOptions) -> Never {
         if shouldLaunchDaemon {
             var args = [execPath, "--daemon-child", "--t3-cli", opt.t3CLIPath]
             if opt.forceShow { args.append("--force") }
-            if let sound = opt.soundName, !sound.isEmpty {
+            if opt.disableSound {
+                args.append("--no-sound")
+            } else if let sound = opt.soundName, !sound.isEmpty {
                 args.append(contentsOf: ["--sound", sound])
             }
             _ = spawnDetachedProcess(args: args)
@@ -931,7 +1004,9 @@ func runVerifyAndEnqueue(opt initialOpt: CLIOptions, execPath: String) -> Never 
 
     var daemonArgs = [execPath, "--daemon-child", "--t3-cli", opt.t3CLIPath]
     if opt.forceShow { daemonArgs.append("--force") }
-    if let sound = opt.soundName, !sound.isEmpty {
+    if opt.disableSound {
+        daemonArgs.append("--no-sound")
+    } else if let sound = opt.soundName, !sound.isEmpty {
         daemonArgs.append(contentsOf: ["--sound", sound])
     }
     if opt.snoozeScaleSeconds != 60 {
@@ -1009,7 +1084,9 @@ func runPreAppKitDispatch() -> CLIOptions {
         if needMonitor {
             var mArgs = [execPath, "--monitor", "--t3-cli", opt.t3CLIPath]
             if opt.forceShow { mArgs.append("--force") }
-            if let sound = opt.soundName, !sound.isEmpty {
+            if opt.disableSound {
+                mArgs.append("--no-sound")
+            } else if let sound = opt.soundName, !sound.isEmpty {
                 mArgs.append(contentsOf: ["--sound", sound])
             }
             _ = spawnDetachedProcess(args: mArgs)
@@ -1995,6 +2072,206 @@ final class SplitRemindButton: NSView {
 
             iconView.contentTintColor = (hoveredSegment == .main) ? .labelColor : .secondaryLabelColor
             chevronView.contentTintColor = (hoveredSegment == .chevron || menuOpen) ? .labelColor : .secondaryLabelColor
+        }
+    }
+}
+
+@MainActor
+final class SoundToggleButton: NSView {
+    private let iconView = NSImageView()
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false
+    private var isPressed = false
+    private var menuOpen = false
+
+    var isSoundEnabled: Bool {
+        didSet { updateAppearance() }
+    }
+    var selectedSoundName: String {
+        didSet { updateAppearance() }
+    }
+
+    var onToggle: (() -> Void)?
+    var onSelectSound: ((String) -> Void)?
+
+    init(isSoundEnabled: Bool, selectedSoundName: String) {
+        self.isSoundEnabled = isSoundEnabled
+        self.selectedSoundName = selectedSoundName
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 32),
+            heightAnchor.constraint(equalToConstant: 32),
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        setAccessibilityRole(.button)
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        isPressed = false
+        updateAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            showSoundMenu()
+            return
+        }
+        isPressed = true
+        updateAppearance()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        let wasPressed = isPressed
+        isPressed = false
+        updateAppearance()
+        if wasPressed && inside {
+            onToggle?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        showSoundMenu()
+    }
+
+    private func showSoundMenu() {
+        let menu = NSMenu(title: "Notification Sound")
+        menu.font = NSFont.systemFont(ofSize: 13)
+
+        let toggleTitle = isSoundEnabled ? "Mute Notification Sound" : "Enable Notification Sound"
+        let toggleItem = NSMenuItem(
+            title: toggleTitle,
+            action: #selector(handleToggleMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+        menu.addItem(.separator())
+
+        var sounds = Preferences.availableSystemSounds()
+        if !selectedSoundName.isEmpty && !sounds.contains(selectedSoundName) {
+            sounds.insert(selectedSoundName, at: 0)
+        }
+
+        for name in sounds {
+            let item = NSMenuItem(
+                title: name,
+                action: #selector(handleSelectSoundMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = name
+            item.state = (isSoundEnabled && name == selectedSoundName) ? .on : .off
+            menu.addItem(item)
+        }
+
+        menuOpen = true
+        updateAppearance()
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
+
+        menuOpen = false
+        isPressed = false
+        isHovered = false
+        updateAppearance()
+    }
+
+    @objc private func handleToggleMenuItem(_ sender: NSMenuItem) {
+        onToggle?()
+    }
+
+    @objc private func handleSelectSoundMenuItem(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, !name.isEmpty else { return }
+        onSelectSound?(name)
+    }
+
+    private func updateAppearance() {
+        let dark = isDarkMode
+        let symbolName = isSoundEnabled ? "bell.fill" : "bell.slash"
+        let label = isSoundEnabled
+            ? "Mute notification sound (\(selectedSoundName))"
+            : "Enable notification sound"
+        setAccessibilityLabel(label)
+        toolTip = isSoundEnabled
+            ? "Notification sound: \(selectedSoundName) (click to mute, right-click to change)"
+            : "Notification sound muted (click to enable, right-click to change)"
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: label) {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+                iconView.image = img.withSymbolConfiguration(cfg)
+            }
+
+            let baseAlpha: CGFloat = isSoundEnabled ? (dark ? 0.095 : 0.055) : (dark ? 0.045 : 0.025)
+            let hoverAlpha: CGFloat = dark ? 0.16 : 0.10
+            let pressAlpha: CGFloat = dark ? 0.22 : 0.15
+            let baseColor: NSColor = dark ? .white : .black
+
+            if isPressed || menuOpen {
+                layer?.backgroundColor = baseColor.withAlphaComponent(pressAlpha).cgColor
+            } else if isHovered {
+                layer?.backgroundColor = baseColor.withAlphaComponent(hoverAlpha).cgColor
+            } else {
+                layer?.backgroundColor = baseColor.withAlphaComponent(baseAlpha).cgColor
+            }
+
+            layer?.borderWidth = 0.5
+            let borderAlpha: CGFloat = isSoundEnabled
+                ? (dark ? 0.14 : 0.11)
+                : (dark ? 0.09 : 0.07)
+            layer?.borderColor = baseColor.withAlphaComponent(borderAlpha).cgColor
+
+            if isSoundEnabled {
+                iconView.contentTintColor = (isHovered || menuOpen) ? .labelColor : .secondaryLabelColor
+            } else {
+                iconView.contentTintColor = (isHovered || menuOpen) ? .secondaryLabelColor : .tertiaryLabelColor
+            }
         }
     }
 }
@@ -3706,6 +3983,7 @@ final class DialogCardView: NSView {
     private let separator = NSView()
 
     let dismissButton: PillButton
+    let soundButton: SoundToggleButton
     let remindButton: SplitRemindButton
     let showAppButton: PillButton
 
@@ -3747,6 +4025,10 @@ final class DialogCardView: NSView {
 
     init(prefs: Preferences) {
         self.dismissButton = PillButton(title: "Dismiss", style: .ghost)
+        self.soundButton = SoundToggleButton(
+            isSoundEnabled: prefs.soundEnabled,
+            selectedSoundName: prefs.soundName
+        )
         self.remindButton = SplitRemindButton(selectedMinutes: prefs.remindMinutes)
         self.showAppButton = PillButton(title: "Show \(kT3AppName)", style: .primary)
         super.init(frame: .zero)
@@ -3777,12 +4059,14 @@ final class DialogCardView: NSView {
         separator.translatesAutoresizingMaskIntoConstraints = false
 
         dismissButton.translatesAutoresizingMaskIntoConstraints = false
+        soundButton.translatesAutoresizingMaskIntoConstraints = false
         remindButton.translatesAutoresizingMaskIntoConstraints = false
         showAppButton.translatesAutoresizingMaskIntoConstraints = false
 
         let actionBar = NSView()
         actionBar.translatesAutoresizingMaskIntoConstraints = false
         actionBar.addSubview(dismissButton)
+        actionBar.addSubview(soundButton)
         actionBar.addSubview(remindButton)
         actionBar.addSubview(showAppButton)
 
@@ -3824,7 +4108,10 @@ final class DialogCardView: NSView {
 
             remindButton.trailingAnchor.constraint(equalTo: showAppButton.leadingAnchor, constant: -8),
             remindButton.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
-            remindButton.leadingAnchor.constraint(greaterThanOrEqualTo: dismissButton.trailingAnchor, constant: 14),
+
+            soundButton.trailingAnchor.constraint(equalTo: remindButton.leadingAnchor, constant: -8),
+            soundButton.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
+            soundButton.leadingAnchor.constraint(greaterThanOrEqualTo: dismissButton.trailingAnchor, constant: 10),
         ])
 
         updateChromeAppearance()
@@ -4361,6 +4648,11 @@ final class DialogCardView: NSView {
 final class AgentNotifyController: NSObject, NSApplicationDelegate {
     private let options: CLIOptions
     private var prefs: Preferences
+    private var soundOverrideMuted: Bool
+    private var soundOverrideName: String?
+    private var currentSound: NSSound?
+    private var lastSoundPlayedAt: TimeInterval = 0
+    private static let soundCooldown: TimeInterval = 1.5
 
     private var panel: FloatingDialogPanel?
     private var cardView: DialogCardView?
@@ -4391,7 +4683,45 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     init(options: CLIOptions) {
         self.options = options
         self.prefs = Preferences.load()
+        self.soundOverrideMuted = options.disableSound
+        self.soundOverrideName = options.soundName
         super.init()
+    }
+
+    private var isSoundEnabled: Bool {
+        !soundOverrideMuted && prefs.soundEnabled
+    }
+
+    private var activeSoundName: String {
+        soundOverrideName ?? prefs.soundName
+    }
+
+    private func syncSoundButtonState() {
+        cardView?.soundButton.isSoundEnabled = isSoundEnabled
+        cardView?.soundButton.selectedSoundName = activeSoundName
+    }
+
+    private func playNotificationSound(forcePreview: Bool = false) {
+        guard forcePreview || isSoundEnabled else { return }
+        let now = Date().timeIntervalSince1970
+        if !forcePreview && (now - lastSoundPlayedAt) < Self.soundCooldown {
+            return
+        }
+        lastSoundPlayedAt = now
+
+        let preferredName = activeSoundName
+        let baseSound = NSSound(named: NSSound.Name(preferredName))
+            ?? (preferredName != kDefaultSoundName ? NSSound(named: NSSound.Name(kDefaultSoundName)) : nil)
+        guard let baseSound else { return }
+        if let copy = baseSound.copy() as? NSSound {
+            currentSound?.stop()
+            currentSound = copy
+            copy.play()
+        } else {
+            baseSound.stop()
+            currentSound = baseSound
+            baseSound.play()
+        }
     }
 
     private func installEditMenu() {
@@ -4522,6 +4852,11 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         }
 
         let panelActivelyVisible = (panel?.isVisible == true && !isHidingForSnooze)
+        let previousById = Dictionary(uniqueKeysWithValues: currentItems.map { ($0.id, $0) })
+        let hasNewOrUpdatedAlert = activeItems.contains { item in
+            guard let prev = previousById[item.id] else { return true }
+            return item.updatedAt > prev.updatedAt + 0.01 || item.kind.priority < prev.kind.priority
+        }
         hideGeneration &+= 1
         isHidingForSnooze = false
 
@@ -4532,6 +4867,9 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             animateEntrance: !panelActivelyVisible,
             anchorTop: panelActivelyVisible
         )
+        if panelActivelyVisible && hasNewOrUpdatedAlert {
+            playNotificationSound()
+        }
         enrichQueueInBackground(pruneRunningIfOlderThan: 5.0)
     }
 
@@ -4591,6 +4929,30 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 self.prefs.save()
                 self.scheduleSnooze(minutes: minutes)
             }
+            card.soundButton.onToggle = { [weak self] in
+                guard let self else { return }
+                if self.isSoundEnabled {
+                    self.prefs.soundEnabled = false
+                    self.prefs.save()
+                    self.syncSoundButtonState()
+                } else {
+                    self.soundOverrideMuted = false
+                    self.prefs.soundEnabled = true
+                    self.prefs.save()
+                    self.syncSoundButtonState()
+                    self.playNotificationSound(forcePreview: true)
+                }
+            }
+            card.soundButton.onSelectSound = { [weak self] name in
+                guard let self else { return }
+                self.soundOverrideMuted = false
+                self.soundOverrideName = nil
+                self.prefs.soundName = name
+                self.prefs.soundEnabled = true
+                self.prefs.save()
+                self.syncSoundButtonState()
+                self.playNotificationSound(forcePreview: true)
+            }
 
             let p = FloatingDialogPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 484, height: 220),
@@ -4615,6 +4977,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
 
         guard let panel, let cardView else { return }
         cardView.remindButton.selectedMinutes = prefs.remindMinutes
+        syncSoundButtonState()
         syncCardState(cardView)
 
         // Capture focused reply editor state in case a rebuild is required while typing
@@ -4672,9 +5035,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             panel.alphaValue = 0.0
             panel.orderFrontRegardless()
 
-            if let soundName = options.soundName, let sound = NSSound(named: NSSound.Name(soundName)) {
-                sound.play()
-            }
+            playNotificationSound()
 
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.22
@@ -5381,10 +5742,8 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             animateEntrance: !panelActivelyVisible,
             anchorTop: panelActivelyVisible
         )
-        if panelActivelyVisible && playSoundIfVisible,
-           let soundName = options.soundName,
-           let sound = NSSound(named: NSSound.Name(soundName)) {
-            sound.play()
+        if panelActivelyVisible && playSoundIfVisible {
+            playNotificationSound()
         }
         enrichQueueInBackground(pruneRunningIfOlderThan: 0)
     }
