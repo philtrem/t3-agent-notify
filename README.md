@@ -45,12 +45,13 @@
 | | Capability | What it does |
 | :---: | :--- | :--- |
 | **Stacking** | **Unified Floating Panel** | Single native AppKit `NSPanel` (`.nonactivatingPanel`) that adapts from a compact single-thread card to a scrollable multi-thread queue — no duplicate windows, no focus stealing. |
-| **Signal** | **T3 Code–Only Filtering** | Ignores standalone CLI, IDE, and Orca sessions, and stays out of your way whenever T3 Code is already frontmost. |
+| **Signal** | **T3 Code–Only Filtering** | Ignores standalone CLI, IDE, and Orca sessions, and stays out of your way while you're actively working in T3 Code. |
+| **Idle** | **Idle-Aware Alerts** | Still shows notifications (and plays sound when on) while T3 Code is open once your Mac has been idle for >= 5 minutes — including events that happened before the idle threshold elapsed. Configure or disable via the in-dialog Settings (`⚙`) menu, CLI flags, or `~/.config/agent-notify/prefs.json`. |
 | **Accuracy** | **Pre-Show & Live Verification** | Verifies `Stop` hooks against `t3 thread show --json` before alerting (no false popups while subagents or background tasks are still running) and reconciles visible items automatically. |
 | **Approvals** | **Live Approval Monitor** | Background `--monitor` watches active runs for pending approvals (`pendingRequestCount > 0`) and clears them automatically once resolved. |
 | **Flow** | **Inline Preview & Quick Reply** | Collapsed by default; expand any ready or input-needed thread to read the latest assistant message (with lightweight Markdown formatting) and reply directly via `t3 thread send`. |
 | **Snooze** | **Per-Thread Reminders** | `Remind in 2 / 5 / 15 / 30 min` (saved in `~/.config/agent-notify/prefs.json`). Each thread keeps its own countdown, survives switching to T3 Code or dismissing other threads, auto-clears if resumed/settled/archived, defers while T3 Code is frontmost, and stacks back into any open dialog when it fires. |
-| **Sound** | **Notification Bell & Mute Toggle** | Plays the native macOS `Glass` chime on alert entrance, stacked arrivals, and reminder wakes (with cooldown). Click the bell button in the action bar to mute/unmute, or right-click it to switch and preview system sounds (persisted in `~/.config/agent-notify/prefs.json`). |
+| **Sound** | **Notification Bell & Mute Toggle** | Plays the native macOS `Pop` sound by default on alert entrance, stacked arrivals, and reminder wakes (with cooldown). Click the bell button in the action bar to mute/unmute, or pick from the curated macOS system sounds (with inline ▶ preview buttons) via right-click or the Settings (`⚙`) menu (persisted in `~/.config/agent-notify/prefs.json`). |
 | **Polish** | **First-Click Responsiveness** | `acceptsFirstMouse` and pass-through border chrome ensure every button responds on the very first click even while another app has focus. |
 
 ---
@@ -123,10 +124,22 @@ This compiles the native binary to `~/.local/bin/agent-notify` and symlinks `foc
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `AGENT_NOTIFY_SOUND` | `Glass` | macOS system sound name (e.g. `Glass`, `Pop`, `Tink`, `Ping`) or `off`/`none` to force silent (in-dialog bell toggles & persists in `~/.config/agent-notify/prefs.json`) |
+| `AGENT_NOTIFY_IDLE_MINUTES` | `5` | Idle threshold in minutes before notifying while T3 Code is frontmost, or `off`/`0` to disable (also configurable via the in-dialog `⚙` menu, CLI, or `~/.config/agent-notify/prefs.json`) |
+| `AGENT_NOTIFY_SOUND` | `Pop` | macOS system sound name (e.g. `Pop`, `Glass`, `Tink`, `Ping`) or `off`/`none` to force silent (in-dialog bell toggles & persists in `~/.config/agent-notify/prefs.json`) |
 | `AGENT_NOTIFY_DEBOUNCE` | `2` | Per-thread+kind debounce window in seconds |
 | `AGENT_NOTIFY_BIN` | `~/.local/bin/agent-notify` | Custom path to the compiled binary |
 | `T3CODE_CLI_PATH` | `~/.t3/bin/t3` | Custom path to the T3 Code CLI |
+
+### Settings CLI
+
+You can also inspect or update persistent preferences (`~/.config/agent-notify/prefs.json`) directly from the terminal:
+
+```bash
+agent-notify --show-settings         # Show current saved preferences
+agent-notify --set-idle-notify off   # Disable idle notifications when T3 Code is open
+agent-notify --set-idle-notify on    # Enable idle notifications when T3 Code is open
+agent-notify --set-idle-minutes 10   # Change idle threshold to 10 minutes (also enables it)
+```
 
 ---
 

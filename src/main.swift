@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -16,8 +17,15 @@ let kDefaultT3CLIPath = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".t3/bin/t3").path
 let kDefaultNotifyBinPath = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent(".local/bin/agent-notify").path
-let kDefaultSoundName = "Glass"
+let kDefaultSoundName = "Pop"
 let kSoundDisableValues: Set<String> = ["none", "off", "false", "0", "silent", "mute"]
+let kDefaultIdleMinutes = 5
+let kMinIdleMinutes = 1
+let kMaxIdleMinutes = 1440
+let kIdleDisableValues: Set<String> = ["none", "off", "false", "0", "disabled", "no"]
+let kIdleEnableValues: Set<String> = ["on", "true", "1", "enabled", "yes"]
+let kSinglePanelWidth: CGFloat = 516
+let kMultiPanelWidth: CGFloat = 532
 let kStaleItemTTL: TimeInterval = 24 * 60 * 60
 let kMaxWatchTTL: TimeInterval = 2 * 60 * 60
 let kActiveRunStatuses: Set<String> = ["running", "preparing", "queued", "starting"]
@@ -88,60 +96,71 @@ struct QueueItem: Codable, Equatable, Sendable {
     var provider: String? = nil
     var snoozeUntil: TimeInterval? = nil
     var isReminded: Bool? = nil
+    var idlePendingSince: TimeInterval? = nil
 
     var isSnoozed: Bool { snoozeUntil != nil }
+    var isIdlePending: Bool { snoozeUntil == nil && idlePendingSince != nil }
 }
 
 struct Preferences: Codable {
     var remindMinutes: Int = 5
     var soundEnabled: Bool = true
     var soundName: String = kDefaultSoundName
+    var notifyWhenIdle: Bool = true
+    var idleMinutes: Int = kDefaultIdleMinutes
 
     static let allowedMinutes: [Int] = [2, 5, 15, 30]
+    static let idleMinutePresets: [Int] = [1, 2, 3, 5, 10, 15, 30]
+    static let minIdleMinutes: Int = kMinIdleMinutes
+    static let maxIdleMinutes: Int = kMaxIdleMinutes
     static let preferredSoundOrder: [String] = [
-        "Glass", "Pop", "Tink", "Ping", "Hero", "Submarine", "Purr", "Bottle",
-        "Blow", "Basso", "Frog", "Funk", "Morse", "Sosumi",
+        "Pop", "Glass", "Tink", "Ping", "Hero", "Submarine",
+        "Purr", "Bottle", "Blow", "Frog", "Funk", "Morse",
     ]
+
+    static func clampedIdleMinutes(_ minutes: Int) -> Int {
+        min(maxIdleMinutes, max(minIdleMinutes, minutes))
+    }
 
     static func availableSystemSounds() -> [String] {
         let fm = FileManager.default
-        let dirs = [
-            "/System/Library/Sounds",
-            (NSHomeDirectory() as NSString).appendingPathComponent("Library/Sounds"),
-        ]
+        let systemSoundsDir = "/System/Library/Sounds"
         let allowedExts: Set<String> = ["aiff", "aif", "wav", "caf", "m4a", "mp3"]
         var found = Set<String>()
-        for dir in dirs {
-            if let entries = try? fm.contentsOfDirectory(atPath: dir) {
-                for entry in entries {
-                    let ext = (entry as NSString).pathExtension.lowercased()
-                    guard allowedExts.contains(ext) else { continue }
-                    let base = (entry as NSString).deletingPathExtension
-                    if !base.isEmpty { found.insert(base) }
-                }
+        if let entries = try? fm.contentsOfDirectory(atPath: systemSoundsDir) {
+            for entry in entries {
+                let ext = (entry as NSString).pathExtension.lowercased()
+                guard allowedExts.contains(ext) else { continue }
+                let base = (entry as NSString).deletingPathExtension
+                if !base.isEmpty { found.insert(base) }
             }
         }
         guard !found.isEmpty else { return preferredSoundOrder }
         let ordered = preferredSoundOrder.filter { found.contains($0) }
-        let extras = found.subtracting(ordered).sorted()
-        return ordered + extras
+        return ordered.isEmpty ? preferredSoundOrder : ordered
     }
 
     enum CodingKeys: String, CodingKey {
         case remindMinutes
         case soundEnabled
         case soundName
+        case notifyWhenIdle
+        case idleMinutes
     }
 
     init(
         remindMinutes: Int = 5,
         soundEnabled: Bool = true,
-        soundName: String = kDefaultSoundName
+        soundName: String = kDefaultSoundName,
+        notifyWhenIdle: Bool = true,
+        idleMinutes: Int = kDefaultIdleMinutes
     ) {
         self.remindMinutes = Self.allowedMinutes.contains(remindMinutes) ? remindMinutes : 5
         self.soundEnabled = soundEnabled
         let trimmed = soundName.trimmingCharacters(in: .whitespacesAndNewlines)
         self.soundName = trimmed.isEmpty ? kDefaultSoundName : trimmed
+        self.notifyWhenIdle = notifyWhenIdle
+        self.idleMinutes = Self.clampedIdleMinutes(idleMinutes)
     }
 
     init(from decoder: Decoder) throws {
@@ -152,6 +171,9 @@ struct Preferences: Codable {
         let rawSound = try c.decodeIfPresent(String.self, forKey: .soundName)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.soundName = rawSound.isEmpty ? kDefaultSoundName : rawSound
+        self.notifyWhenIdle = try c.decodeIfPresent(Bool.self, forKey: .notifyWhenIdle) ?? true
+        let rawIdle = try c.decodeIfPresent(Int.self, forKey: .idleMinutes) ?? kDefaultIdleMinutes
+        self.idleMinutes = Self.clampedIdleMinutes(rawIdle)
     }
 
     static var fileURL: URL {
@@ -159,6 +181,10 @@ struct Preferences: Codable {
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent("agent-notify", isDirectory: true)
             .appendingPathComponent("prefs.json", isDirectory: false)
+    }
+
+    static func modificationDate() -> Date? {
+        try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.modificationDate] as? Date
     }
 
     static func load() -> Preferences {
@@ -191,6 +217,11 @@ struct CLIOptions {
     var watchThreadId: String? = nil
     var unwatchThreadId: String? = nil
     var runMonitor: Bool = false
+    var showSettings: Bool = false
+    var showHelp: Bool = false
+    var setIdleNotify: Bool? = nil
+    var setIdleMinutes: Int? = nil
+    var settingsParseError: String? = nil
 
     var threadId: String = ""
     var title: String? = nil
@@ -202,8 +233,45 @@ struct CLIOptions {
     var kind: AlertKind = .ready
     var soundName: String? = nil
     var disableSound: Bool = false
+    var idleMinutesOverride: Int? = nil
+    var disableIdleNotify: Bool = false
     var t3CLIPath: String = ProcessInfo.processInfo.environment["T3CODE_CLI_PATH"] ?? kDefaultT3CLIPath
     var snoozeScaleSeconds: Int = 60
+    var idleScaleSeconds: Int = 60
+
+    func effectiveIdleNotifyEnabled(prefs: Preferences) -> Bool {
+        if disableIdleNotify { return false }
+        if idleMinutesOverride != nil { return true }
+        return prefs.notifyWhenIdle
+    }
+
+    func effectiveIdleMinutes(prefs: Preferences) -> Int {
+        idleMinutesOverride ?? prefs.idleMinutes
+    }
+
+    func effectiveIdleThresholdSeconds(prefs: Preferences) -> TimeInterval {
+        TimeInterval(effectiveIdleMinutes(prefs: prefs) * idleScaleSeconds)
+    }
+
+    func appendForwardedFlags(to args: inout [String]) {
+        if forceShow { args.append("--force") }
+        if disableSound {
+            args.append("--no-sound")
+        } else if let sound = soundName, !sound.isEmpty {
+            args.append(contentsOf: ["--sound", sound])
+        }
+        if snoozeScaleSeconds != 60 {
+            args.append(contentsOf: ["--snooze-unit-seconds", "\(snoozeScaleSeconds)"])
+        }
+        if disableIdleNotify {
+            args.append("--no-idle-notify")
+        } else if let idleMins = idleMinutesOverride {
+            args.append(contentsOf: ["--idle-minutes", "\(idleMins)"])
+        }
+        if idleScaleSeconds != 60 {
+            args.append(contentsOf: ["--idle-unit-seconds", "\(idleScaleSeconds)"])
+        }
+    }
 
     static func parse(_ args: [String]) -> CLIOptions {
         var opt = CLIOptions()
@@ -218,6 +286,38 @@ struct CLIOptions {
                 return nil
             }
             switch flag {
+            case "--help", "-h":
+                opt.showHelp = true
+            case "--show-settings":
+                opt.showSettings = true
+            case "--set-idle-notify":
+                if let v = nextValue() {
+                    let lower = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if kIdleEnableValues.contains(lower) {
+                        opt.setIdleNotify = true
+                    } else if kIdleDisableValues.contains(lower) {
+                        opt.setIdleNotify = false
+                    } else {
+                        opt.settingsParseError = "Invalid value for --set-idle-notify: '\(v)' (expected on or off)"
+                    }
+                } else {
+                    opt.settingsParseError = "Missing value for --set-idle-notify (expected on or off)"
+                }
+            case "--set-idle-minutes":
+                if let v = nextValue() {
+                    let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let lower = trimmed.lowercased()
+                    if kIdleDisableValues.contains(lower) {
+                        opt.setIdleNotify = false
+                    } else if let n = Int(trimmed), n >= 1 {
+                        opt.setIdleMinutes = Preferences.clampedIdleMinutes(n)
+                        opt.setIdleNotify = true
+                    } else {
+                        opt.settingsParseError = "Invalid value for --set-idle-minutes: '\(v)' (expected a positive integer 1–\(Preferences.maxIdleMinutes) or off)"
+                    }
+                } else {
+                    opt.settingsParseError = "Missing value for --set-idle-minutes (expected a positive integer 1–\(Preferences.maxIdleMinutes) or off)"
+                }
             case "--detach":
                 opt.detach = true
             case "--verify-and-enqueue":
@@ -264,10 +364,26 @@ struct CLIOptions {
             case "--no-sound":
                 opt.disableSound = true
                 opt.soundName = nil
+            case "--idle-minutes":
+                if let v = nextValue() {
+                    let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if kIdleDisableValues.contains(trimmed.lowercased()) {
+                        opt.disableIdleNotify = true
+                        opt.idleMinutesOverride = nil
+                    } else if let n = Int(trimmed), n >= 1 {
+                        opt.disableIdleNotify = false
+                        opt.idleMinutesOverride = Preferences.clampedIdleMinutes(n)
+                    }
+                }
+            case "--no-idle-notify":
+                opt.disableIdleNotify = true
+                opt.idleMinutesOverride = nil
             case "--t3-cli":
                 if let v = nextValue(), !v.isEmpty { opt.t3CLIPath = v }
             case "--snooze-unit-seconds":
                 if let v = nextValue(), let n = Int(v), n > 0 { opt.snoozeScaleSeconds = n }
+            case "--idle-unit-seconds":
+                if let v = nextValue(), let n = Int(v), n > 0 { opt.idleScaleSeconds = n }
             default:
                 break
             }
@@ -360,6 +476,11 @@ enum Store {
             "--clear-thread",
             "--clear-all",
             "--detach",
+            "--show-settings",
+            "--set-idle-notify",
+            "--set-idle-minutes",
+            "--help",
+            "-h",
         ]
         return args.contains { helperFlags.contains($0) }
     }
@@ -469,7 +590,10 @@ enum Store {
         return String(collapsed[..<idx]).trimmingCharacters(in: .whitespaces) + "…"
     }
 
-    static func upsertFromCLI(_ opt: CLIOptions) -> (items: [QueueItem], existingDaemon: pid_t?) {
+    static func upsertFromCLI(
+        _ opt: CLIOptions,
+        idlePendingSince: TimeInterval? = nil
+    ) -> (items: [QueueItem], existingDaemon: pid_t?) {
         withLock {
             var items = opt.resetQueue ? [] : loadQueueUnlocked()
             let now = Date().timeIntervalSince1970
@@ -499,6 +623,7 @@ enum Store {
                 // A fresh event for this thread wakes it from any prior snooze
                 existing.snoozeUntil = nil
                 existing.isReminded = nil
+                existing.idlePendingSince = idlePendingSince
                 items[idx] = existing
             } else {
                 let fallbackTitle = cleanTitle ?? cleanSnippet ?? cleanProject ?? "T3 Code Thread"
@@ -514,7 +639,8 @@ enum Store {
                     waitingFor: cleanWaitingFor,
                     provider: opt.provider,
                     snoozeUntil: nil,
-                    isReminded: nil
+                    isReminded: nil,
+                    idlePendingSince: idlePendingSince
                 )
                 items.append(newItem)
             }
@@ -528,14 +654,26 @@ enum Store {
     }
 
     static func activeItems(from items: [QueueItem]) -> [QueueItem] {
-        items.filter { $0.snoozeUntil == nil }
+        items.filter { $0.snoozeUntil == nil && $0.idlePendingSince == nil }
     }
 
     static func snoozedItems(from items: [QueueItem]) -> [QueueItem] {
         items.filter { $0.snoozeUntil != nil }
     }
 
-    static func clearActiveItemsKeepingSnoozed() -> [QueueItem] {
+    static func idlePendingItems(from items: [QueueItem]) -> [QueueItem] {
+        items.filter { $0.snoozeUntil == nil && $0.idlePendingSince != nil }
+    }
+
+    static func clearActiveItemsKeepingDeferred() -> [QueueItem] {
+        withLock {
+            let kept = loadQueueUnlocked().filter { $0.snoozeUntil != nil || $0.idlePendingSince != nil }
+            saveQueueUnlocked(kept)
+            return sortItems(kept)
+        }
+    }
+
+    static func clearActiveAndIdlePendingKeepingSnoozed() -> [QueueItem] {
         withLock {
             let kept = loadQueueUnlocked().filter { $0.snoozeUntil != nil }
             saveQueueUnlocked(kept)
@@ -546,7 +684,7 @@ enum Store {
     static func snoozeActiveItems(until fireAt: TimeInterval) -> [QueueItem] {
         withLock {
             var items = loadQueueUnlocked()
-            for idx in items.indices where items[idx].snoozeUntil == nil {
+            for idx in items.indices where items[idx].snoozeUntil == nil && items[idx].idlePendingSince == nil {
                 items[idx].snoozeUntil = fireAt
                 items[idx].isReminded = nil
             }
@@ -728,6 +866,78 @@ func isT3FrontmostCLI() -> Bool {
     return info.contains("\"\(kT3BundleId)\"")
 }
 
+func currentSystemIdleSeconds() -> TimeInterval {
+    guard let anyEvent = CGEventType(rawValue: ~0) else { return 0 }
+    let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+    guard seconds.isFinite && seconds >= 0 else { return 0 }
+    return seconds
+}
+
+enum EnqueueEligibility {
+    case drop
+    case enqueueActive
+    case enqueueIdlePending(since: TimeInterval)
+}
+
+func evaluateEnqueueEligibility(
+    opt: CLIOptions,
+    now: TimeInterval = Date().timeIntervalSince1970
+) -> EnqueueEligibility {
+    if opt.forceShow {
+        return .enqueueActive
+    }
+    guard isT3RunningCLI() else {
+        return .drop
+    }
+    guard isT3FrontmostCLI() else {
+        return .enqueueActive
+    }
+    let prefs = Preferences.load()
+    guard opt.effectiveIdleNotifyEnabled(prefs: prefs) else {
+        return .drop
+    }
+    let threshold = opt.effectiveIdleThresholdSeconds(prefs: prefs)
+    if currentSystemIdleSeconds() >= threshold {
+        return .enqueueActive
+    }
+    return .enqueueIdlePending(since: now)
+}
+
+func formatIdleMinutesLabel(_ minutes: Int) -> String {
+    minutes == 1 ? "1 minute" : "\(minutes) minutes"
+}
+
+func printSettingsSummary(_ prefs: Preferences) {
+    let idleStatus = prefs.notifyWhenIdle
+        ? "enabled (after \(formatIdleMinutesLabel(prefs.idleMinutes)))"
+        : "disabled (threshold: \(formatIdleMinutesLabel(prefs.idleMinutes)))"
+    let soundStatus = prefs.soundEnabled ? "enabled (\(prefs.soundName))" : "muted (\(prefs.soundName))"
+    print("Preferences (\(Preferences.fileURL.path)):")
+    print("  Notify when idle in T3 Code: \(idleStatus)")
+    print("  Notification sound:          \(soundStatus)")
+    print("  Default reminder delay:      \(formatIdleMinutesLabel(prefs.remindMinutes))")
+}
+
+func printCLIHelp() {
+    let bin = (CommandLine.arguments.first as NSString?)?.lastPathComponent ?? "agent-notify"
+    print("""
+    Usage: \(bin) [options]
+
+    Settings:
+      --show-settings               Show saved notification preferences
+      --set-idle-notify on|off      Enable or disable notifications while T3 Code is open and idle
+      --set-idle-minutes <N|off>    Set idle threshold in minutes (1–\(Preferences.maxIdleMinutes)) or 'off' to disable
+
+    Runtime overrides:
+      --idle-minutes <N|off>        Override idle threshold for this invocation (or 'off')
+      --no-idle-notify              Disable idle notifications for this invocation
+      --sound <name|off>            Override macOS system sound name (or 'off')
+      --no-sound                    Disable sound for this invocation
+      --clear-all                   Clear queued/snoozed alerts and stop running daemon/monitor
+      -h, --help                    Show this help message
+    """)
+}
+
 func isMonitorLocked() -> Bool {
     let fd = open(kMonitorLockFilePath, O_CREAT | O_RDWR, 0o600)
     guard fd >= 0 else { return false }
@@ -778,11 +988,15 @@ func runApprovalMonitorLoop(opt: CLIOptions) -> Never {
 
         let now = Date().timeIntervalSince1970
         let t3Frontmost = opt.forceShow ? false : isT3FrontmostCLI()
+        let prefs = Preferences.load()
+        let idleNotifyEnabled = opt.effectiveIdleNotifyEnabled(prefs: prefs)
+        let idleThreshold = opt.effectiveIdleThresholdSeconds(prefs: prefs)
+        let idleNow = (t3Frontmost && idleNotifyEnabled) ? currentSystemIdleSeconds() : 0
 
         var updatedMap: [String: WatchedThread] = [:]
         for w in watched { updatedMap[w.id] = w }
         var toUnwatch = Set<String>()
-        var toEnqueue: [(WatchedThread, T3ThreadShowResponse.ThreadInfo)] = []
+        var toEnqueue: [(WatchedThread, T3ThreadShowResponse.ThreadInfo, TimeInterval?)] = []
         var toClearFromQueue = Set<String>()
 
         for w in watched {
@@ -811,7 +1025,10 @@ func runApprovalMonitorLoop(opt: CLIOptions) -> Never {
                     nextW.lastNotifiedKey = alertKey
                     updatedMap[w.id] = nextW
                     if !t3Frontmost {
-                        toEnqueue.append((nextW, info))
+                        toEnqueue.append((nextW, info, nil))
+                    } else if idleNotifyEnabled {
+                        let pendingSince: TimeInterval? = (idleNow >= idleThreshold) ? nil : now
+                        toEnqueue.append((nextW, info, pendingSince))
                     }
                 }
                 continue
@@ -854,7 +1071,7 @@ func runApprovalMonitorLoop(opt: CLIOptions) -> Never {
                         shouldSignalDaemon = true
                     }
                 }
-                for (w, info) in toEnqueue {
+                for (w, info, pendingSince) in toEnqueue {
                     let resolvedTitle = Store.sanitizeSingleLine(info.title, maxLength: 90)
                         ?? w.snippet
                         ?? w.project
@@ -870,7 +1087,10 @@ func runApprovalMonitorLoop(opt: CLIOptions) -> Never {
                         titleResolved: info.title != nil,
                         lastMessage: nil,
                         waitingFor: pendingDetail,
-                        provider: displayProviderName(info.providerInstanceId)
+                        provider: displayProviderName(info.providerInstanceId),
+                        snoozeUntil: nil,
+                        isReminded: nil,
+                        idlePendingSince: pendingSince
                     )
                     if let idx = queue.firstIndex(where: { $0.id == w.id }) {
                         var merged = item
@@ -897,12 +1117,7 @@ func runApprovalMonitorLoop(opt: CLIOptions) -> Never {
 
         if shouldLaunchDaemon {
             var args = [execPath, "--daemon-child", "--t3-cli", opt.t3CLIPath]
-            if opt.forceShow { args.append("--force") }
-            if opt.disableSound {
-                args.append("--no-sound")
-            } else if let sound = opt.soundName, !sound.isEmpty {
-                args.append(contentsOf: ["--sound", sound])
-            }
+            opt.appendForwardedFlags(to: &args)
             _ = spawnDetachedProcess(args: args)
         }
 
@@ -944,8 +1159,16 @@ func runVerifyAndEnqueue(opt initialOpt: CLIOptions, execPath: String) -> Never 
     for (attempt, delay) in delaysMicros.enumerated() {
         usleep(delay)
 
-        if !opt.forceShow && (!isT3RunningCLI() || isT3FrontmostCLI()) {
-            Darwin.exit(0)
+        if !opt.forceShow {
+            if !isT3RunningCLI() {
+                Darwin.exit(0)
+            }
+            if isT3FrontmostCLI() {
+                let prefs = Preferences.load()
+                if !opt.effectiveIdleNotifyEnabled(prefs: prefs) {
+                    Darwin.exit(0)
+                }
+            }
         }
 
         guard let info = fetchT3ThreadInfo(threadId: opt.threadId, cliPath: opt.t3CLIPath) else {
@@ -991,11 +1214,17 @@ func runVerifyAndEnqueue(opt initialOpt: CLIOptions, execPath: String) -> Never 
         Darwin.exit(0)
     }
 
-    if !opt.forceShow && (!isT3RunningCLI() || isT3FrontmostCLI()) {
+    let idlePendingSince: TimeInterval?
+    switch evaluateEnqueueEligibility(opt: opt) {
+    case .drop:
         Darwin.exit(0)
+    case .enqueueActive:
+        idlePendingSince = nil
+    case .enqueueIdlePending(let since):
+        idlePendingSince = since
     }
 
-    let (_, existingDaemon) = Store.upsertFromCLI(opt)
+    let (_, existingDaemon) = Store.upsertFromCLI(opt, idlePendingSince: idlePendingSince)
     if let daemon = existingDaemon, !opt.resetQueue {
         if kill(daemon, SIGUSR1) == 0 {
             Darwin.exit(0)
@@ -1003,15 +1232,7 @@ func runVerifyAndEnqueue(opt initialOpt: CLIOptions, execPath: String) -> Never 
     }
 
     var daemonArgs = [execPath, "--daemon-child", "--t3-cli", opt.t3CLIPath]
-    if opt.forceShow { daemonArgs.append("--force") }
-    if opt.disableSound {
-        daemonArgs.append("--no-sound")
-    } else if let sound = opt.soundName, !sound.isEmpty {
-        daemonArgs.append(contentsOf: ["--sound", sound])
-    }
-    if opt.snoozeScaleSeconds != 60 {
-        daemonArgs.append(contentsOf: ["--snooze-unit-seconds", "\(opt.snoozeScaleSeconds)"])
-    }
+    opt.appendForwardedFlags(to: &daemonArgs)
     spawnDetachedDaemon(args: daemonArgs)
 }
 
@@ -1019,6 +1240,37 @@ func runPreAppKitDispatch() -> CLIOptions {
     let rawArgs = CommandLine.arguments
     let opt = CLIOptions.parse(rawArgs)
     let execPath = rawArgs.first ?? kDefaultNotifyBinPath
+
+    if opt.showHelp {
+        printCLIHelp()
+        Darwin.exit(0)
+    }
+
+    if let err = opt.settingsParseError {
+        fputs("Error: \(err)\n", stderr)
+        Darwin.exit(2)
+    }
+
+    if opt.setIdleNotify != nil || opt.setIdleMinutes != nil || opt.showSettings {
+        var prefs = Preferences.load()
+        var mutated = false
+        if let mins = opt.setIdleMinutes {
+            prefs.idleMinutes = mins
+            mutated = true
+        }
+        if let enabled = opt.setIdleNotify {
+            prefs.notifyWhenIdle = enabled
+            mutated = true
+        }
+        if mutated {
+            prefs.save()
+            if let daemon = Store.withLock({ Store.readDaemonPIDUnlocked() }) {
+                _ = kill(daemon, SIGUSR1)
+            }
+        }
+        printSettingsSummary(prefs)
+        Darwin.exit(0)
+    }
 
     if opt.runMonitor {
         runApprovalMonitorLoop(opt: opt)
@@ -1083,12 +1335,7 @@ func runPreAppKitDispatch() -> CLIOptions {
         }
         if needMonitor {
             var mArgs = [execPath, "--monitor", "--t3-cli", opt.t3CLIPath]
-            if opt.forceShow { mArgs.append("--force") }
-            if opt.disableSound {
-                mArgs.append("--no-sound")
-            } else if let sound = opt.soundName, !sound.isEmpty {
-                mArgs.append(contentsOf: ["--sound", sound])
-            }
+            opt.appendForwardedFlags(to: &mArgs)
             _ = spawnDetachedProcess(args: mArgs)
         }
         Darwin.exit(0)
@@ -1119,6 +1366,18 @@ func runPreAppKitDispatch() -> CLIOptions {
     }
 
     if !rawArgs.contains("--daemon-child") {
+        if !opt.forceShow {
+            if !isT3RunningCLI() {
+                Darwin.exit(0)
+            }
+            if isT3FrontmostCLI() {
+                let prefs = Preferences.load()
+                if !opt.effectiveIdleNotifyEnabled(prefs: prefs) {
+                    Darwin.exit(0)
+                }
+            }
+        }
+
         // For detached "ready" notifications on a real T3 Code thread, verify asynchronously
         // BEFORE enqueuing or waking an existing daemon so threads still running background
         // tasks / subagents never flash or enter the queue.
@@ -1134,7 +1393,17 @@ func runPreAppKitDispatch() -> CLIOptions {
             spawnDetachedDaemon(args: verifyArgs)
         }
 
-        let (_, existingDaemon) = Store.upsertFromCLI(opt)
+        let idlePendingSince: TimeInterval?
+        switch evaluateEnqueueEligibility(opt: opt) {
+        case .drop:
+            Darwin.exit(0)
+        case .enqueueActive:
+            idlePendingSince = nil
+        case .enqueueIdlePending(let since):
+            idlePendingSince = since
+        }
+
+        let (_, existingDaemon) = Store.upsertFromCLI(opt, idlePendingSince: idlePendingSince)
 
         if let daemon = existingDaemon, !opt.resetQueue {
             if kill(daemon, SIGUSR1) == 0 {
@@ -2077,6 +2346,246 @@ final class SplitRemindButton: NSView {
 }
 
 @MainActor
+final class SoundMenuItemView: NSView {
+    let soundName: String
+    let isSelected: Bool
+    var onSelect: ((String) -> Void)?
+    var onPreview: ((String) -> Void)?
+
+    private let checkView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var trackingArea: NSTrackingArea?
+
+    private var isRowHovered = false
+    private var isPlayHovered = false
+    private var isPlayPressed = false
+
+    init(soundName: String, isSelected: Bool) {
+        self.soundName = soundName
+        self.isSelected = isSelected
+        super.init(frame: NSRect(x: 0, y: 0, width: 210, height: 26))
+        autoresizingMask = [.width]
+
+        if let checkImg = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+            checkView.image = checkImg.withSymbolConfiguration(cfg)
+        }
+        checkView.isHidden = !isSelected
+        addSubview(checkView)
+
+        titleLabel.stringValue = soundName
+        titleLabel.font = NSFont.systemFont(ofSize: 13)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        addSubview(titleLabel)
+
+        toolTip = "Click to select \(soundName), or click the play button to preview"
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private var playButtonRect: NSRect {
+        let w: CGFloat = 26
+        let h: CGFloat = 20
+        return NSRect(
+            x: max(bounds.width - 9 - w, 120),
+            y: round((bounds.height - h) / 2),
+            width: w,
+            height: h
+        )
+    }
+
+    private var playHitRect: NSRect {
+        playButtonRect.insetBy(dx: -2, dy: -2)
+    }
+
+    override func layout() {
+        super.layout()
+        let h = bounds.height
+        checkView.frame = NSRect(x: 11, y: round((h - 13) / 2), width: 13, height: 13)
+        let playRect = playButtonRect
+        let labelX: CGFloat = 28
+        let labelW = max(60, playRect.minX - labelX - 6)
+        titleLabel.frame = NSRect(x: labelX, y: round((h - 17) / 2), width: labelW, height: 17)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        isRowHovered = false
+        isPlayHovered = false
+        isPlayPressed = false
+        updateColors()
+        needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+        needsDisplay = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        isRowHovered = true
+        isPlayHovered = playHitRect.contains(pt)
+        updateColors()
+        needsDisplay = true
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let nowPlayHovered = playHitRect.contains(pt)
+        if !isRowHovered || nowPlayHovered != isPlayHovered {
+            isRowHovered = true
+            isPlayHovered = nowPlayHovered
+            updateColors()
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isRowHovered = false
+        isPlayHovered = false
+        isPlayPressed = false
+        updateColors()
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if playHitRect.contains(pt) {
+            isPlayPressed = true
+            isPlayHovered = true
+            updateColors()
+            needsDisplay = true
+            onPreview?(soundName)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if playHitRect.contains(pt) {
+            if !isPlayPressed {
+                onPreview?(soundName)
+            }
+            isPlayPressed = false
+            updateColors()
+            needsDisplay = true
+            return
+        }
+        isPlayPressed = false
+        if bounds.contains(pt) {
+            var rootMenu = enclosingMenuItem?.menu
+            while let parent = rootMenu?.supermenu {
+                rootMenu = parent
+            }
+            rootMenu?.cancelTracking()
+            onSelect?(soundName)
+        }
+    }
+
+    private func updateColors() {
+        let dark = isDarkMode
+        if isRowHovered {
+            let fg = dark
+                ? NSColor.white
+                : NSColor(srgbRed: 0.078, green: 0.082, blue: 0.094, alpha: 1.0)
+            checkView.contentTintColor = fg
+            titleLabel.textColor = fg
+        } else {
+            checkView.contentTintColor = .labelColor
+            titleLabel.textColor = .labelColor
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = isDarkMode
+
+        if isRowHovered {
+            let bgRect = bounds.insetBy(dx: 5, dy: 1)
+            let rowPath = NSBezierPath(roundedRect: bgRect, xRadius: 5.5, yRadius: 5.5)
+            let rowFill = dark
+                ? NSColor(srgbRed: 0.133, green: 0.137, blue: 0.153, alpha: 0.72)
+                : NSColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.048)
+            rowFill.setFill()
+            rowPath.fill()
+        }
+
+        let playFill: NSColor
+        let playBorder: NSColor
+        let iconColor: NSColor
+        if dark {
+            if isPlayPressed {
+                playFill = NSColor(srgbRed: 0.388, green: 0.404, blue: 0.455, alpha: 1.0)
+                playBorder = NSColor(srgbRed: 0.490, green: 0.506, blue: 0.565, alpha: 1.0)
+                iconColor = .white
+            } else if isPlayHovered {
+                playFill = NSColor(srgbRed: 0.333, green: 0.345, blue: 0.388, alpha: 1.0)
+                playBorder = NSColor(srgbRed: 0.427, green: 0.443, blue: 0.498, alpha: 1.0)
+                iconColor = .white
+            } else {
+                playFill = NSColor(srgbRed: 0.282, green: 0.290, blue: 0.325, alpha: 1.0)
+                playBorder = NSColor(srgbRed: 0.373, green: 0.384, blue: 0.431, alpha: 1.0)
+                iconColor = NSColor(srgbRed: 0.941, green: 0.945, blue: 0.961, alpha: 1.0)
+            }
+        } else {
+            if isPlayPressed {
+                playFill = NSColor(srgbRed: 0.914, green: 0.922, blue: 0.941, alpha: 1.0)
+                playBorder = NSColor(srgbRed: 0.549, green: 0.565, blue: 0.612, alpha: 1.0)
+                iconColor = .black
+            } else if isPlayHovered {
+                playFill = .white
+                playBorder = NSColor(srgbRed: 0.620, green: 0.635, blue: 0.682, alpha: 1.0)
+                iconColor = NSColor(srgbRed: 0.067, green: 0.067, blue: 0.075, alpha: 1.0)
+            } else {
+                playFill = .white
+                playBorder = NSColor(srgbRed: 0.769, green: 0.780, blue: 0.816, alpha: 1.0)
+                iconColor = NSColor(srgbRed: 0.184, green: 0.192, blue: 0.216, alpha: 1.0)
+            }
+        }
+
+        let playRect = playButtonRect
+        let pPath = NSBezierPath(roundedRect: playRect, xRadius: 5.5, yRadius: 5.5)
+        playFill.setFill()
+        pPath.fill()
+
+        let strokePath = NSBezierPath(roundedRect: playRect.insetBy(dx: 0.25, dy: 0.25), xRadius: 5.25, yRadius: 5.25)
+        strokePath.lineWidth = 0.5
+        playBorder.setStroke()
+        strokePath.stroke()
+
+        if let baseImg = NSImage(systemSymbolName: "play.fill", accessibilityDescription: "Preview \(soundName)") {
+            let sizeCfg = NSImage.SymbolConfiguration(pointSize: 9.0, weight: .semibold)
+            let colorCfg = NSImage.SymbolConfiguration(paletteColors: [iconColor])
+            let img = baseImg.withSymbolConfiguration(sizeCfg.applying(colorCfg)) ?? baseImg
+            let imgSize = img.size
+            let drawRect = NSRect(
+                x: playRect.minX + (playRect.width - imgSize.width) / 2.0,
+                y: playRect.minY + (playRect.height - imgSize.height) / 2.0,
+                width: imgSize.width,
+                height: imgSize.height
+            )
+            img.draw(in: drawRect)
+        }
+    }
+}
+
+@MainActor
 final class SoundToggleButton: NSView {
     private let iconView = NSImageView()
     private var trackingArea: NSTrackingArea?
@@ -2093,6 +2602,7 @@ final class SoundToggleButton: NSView {
 
     var onToggle: (() -> Void)?
     var onSelectSound: ((String) -> Void)?
+    var onPreviewSound: ((String) -> Void)?
 
     init(isSoundEnabled: Bool, selectedSoundName: String) {
         self.isSoundEnabled = isSoundEnabled
@@ -2194,20 +2704,20 @@ final class SoundToggleButton: NSView {
         menu.addItem(toggleItem)
         menu.addItem(.separator())
 
-        var sounds = Preferences.availableSystemSounds()
-        if !selectedSoundName.isEmpty && !sounds.contains(selectedSoundName) {
-            sounds.insert(selectedSoundName, at: 0)
-        }
-
+        let sounds = Preferences.availableSystemSounds()
         for name in sounds {
-            let item = NSMenuItem(
-                title: name,
-                action: #selector(handleSelectSoundMenuItem(_:)),
-                keyEquivalent: ""
+            let item = NSMenuItem()
+            let row = SoundMenuItemView(
+                soundName: name,
+                isSelected: isSoundEnabled && name == selectedSoundName
             )
-            item.target = self
-            item.representedObject = name
-            item.state = (isSoundEnabled && name == selectedSoundName) ? .on : .off
+            row.onSelect = { [weak self] chosen in
+                self?.onSelectSound?(chosen)
+            }
+            row.onPreview = { [weak self] previewName in
+                self?.onPreviewSound?(previewName)
+            }
+            item.view = row
             menu.addItem(item)
         }
 
@@ -2224,11 +2734,6 @@ final class SoundToggleButton: NSView {
 
     @objc private func handleToggleMenuItem(_ sender: NSMenuItem) {
         onToggle?()
-    }
-
-    @objc private func handleSelectSoundMenuItem(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String, !name.isEmpty else { return }
-        onSelectSound?(name)
     }
 
     private func updateAppearance() {
@@ -2272,6 +2777,268 @@ final class SoundToggleButton: NSView {
             } else {
                 iconView.contentTintColor = (isHovered || menuOpen) ? .secondaryLabelColor : .tertiaryLabelColor
             }
+        }
+    }
+}
+
+@MainActor
+final class SettingsButton: NSView {
+    private let iconView = NSImageView()
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false
+    private var isPressed = false
+    private var menuOpen = false
+
+    var isIdleNotifyEnabled: Bool {
+        didSet { updateAppearance() }
+    }
+    var selectedIdleMinutes: Int {
+        didSet { updateAppearance() }
+    }
+    var isSoundEnabled: Bool {
+        didSet { updateAppearance() }
+    }
+    var selectedSoundName: String {
+        didSet { updateAppearance() }
+    }
+
+    var onToggleIdleNotify: (() -> Void)?
+    var onSelectIdleMinutes: ((Int) -> Void)?
+    var onRequestCustomIdleMinutes: (() -> Void)?
+    var onToggleSound: (() -> Void)?
+    var onSelectSound: ((String) -> Void)?
+    var onPreviewSound: ((String) -> Void)?
+
+    init(
+        isIdleNotifyEnabled: Bool,
+        selectedIdleMinutes: Int,
+        isSoundEnabled: Bool,
+        selectedSoundName: String
+    ) {
+        self.isIdleNotifyEnabled = isIdleNotifyEnabled
+        self.selectedIdleMinutes = selectedIdleMinutes
+        self.isSoundEnabled = isSoundEnabled
+        self.selectedSoundName = selectedSoundName
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = true
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 32),
+            heightAnchor.constraint(equalToConstant: 32),
+            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        setAccessibilityRole(.button)
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        isPressed = false
+        updateAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        updateAppearance()
+        showSettingsMenu()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        showSettingsMenu()
+    }
+
+    private func makeSectionHeader(_ title: String) -> NSMenuItem {
+        if #available(macOS 14.0, *) {
+            return NSMenuItem.sectionHeader(title: title)
+        }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        return item
+    }
+
+    private func showSettingsMenu() {
+        let menu = NSMenu(title: "Settings")
+        menu.font = NSFont.systemFont(ofSize: 13)
+
+        menu.addItem(makeSectionHeader("When \(kT3AppName) Is Open"))
+
+        let idleToggle = NSMenuItem(
+            title: "Notify when computer is idle",
+            action: #selector(handleToggleIdleNotify(_:)),
+            keyEquivalent: ""
+        )
+        idleToggle.target = self
+        idleToggle.state = isIdleNotifyEnabled ? .on : .off
+        menu.addItem(idleToggle)
+
+        menu.addItem(.separator())
+        menu.addItem(makeSectionHeader("Idle Time Threshold"))
+
+        var minuteOptions = Preferences.idleMinutePresets
+        let isCustomPreset = !minuteOptions.contains(selectedIdleMinutes)
+        if isCustomPreset {
+            minuteOptions.append(selectedIdleMinutes)
+            minuteOptions.sort()
+        }
+
+        for mins in minuteOptions {
+            let suffix = (isCustomPreset && mins == selectedIdleMinutes) ? " (Custom)" : ""
+            let item = NSMenuItem(
+                title: "After \(formatIdleMinutesLabel(mins))\(suffix)",
+                action: #selector(handleSelectIdleMinutes(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = mins
+            item.state = (isIdleNotifyEnabled && mins == selectedIdleMinutes) ? .on : .off
+            menu.addItem(item)
+        }
+
+        let customItem = NSMenuItem(
+            title: "Custom…",
+            action: #selector(handleCustomIdleMinutes(_:)),
+            keyEquivalent: ""
+        )
+        customItem.target = self
+        menu.addItem(customItem)
+
+        menu.addItem(.separator())
+
+        let soundParent = NSMenuItem(title: "Notification Sound", action: nil, keyEquivalent: "")
+        let soundSubmenu = NSMenu(title: "Notification Sound")
+        soundSubmenu.font = NSFont.systemFont(ofSize: 13)
+
+        let soundToggle = NSMenuItem(
+            title: isSoundEnabled ? "Mute Notification Sound" : "Enable Notification Sound",
+            action: #selector(handleToggleSound(_:)),
+            keyEquivalent: ""
+        )
+        soundToggle.target = self
+        soundSubmenu.addItem(soundToggle)
+        soundSubmenu.addItem(.separator())
+
+        let sounds = Preferences.availableSystemSounds()
+        for name in sounds {
+            let item = NSMenuItem()
+            let row = SoundMenuItemView(
+                soundName: name,
+                isSelected: isSoundEnabled && name == selectedSoundName
+            )
+            row.onSelect = { [weak self] chosen in
+                self?.onSelectSound?(chosen)
+            }
+            row.onPreview = { [weak self] previewName in
+                self?.onPreviewSound?(previewName)
+            }
+            item.view = row
+            soundSubmenu.addItem(item)
+        }
+        soundParent.submenu = soundSubmenu
+        menu.addItem(soundParent)
+
+        menuOpen = true
+        updateAppearance()
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
+
+        menuOpen = false
+        isPressed = false
+        isHovered = false
+        updateAppearance()
+    }
+
+    @objc private func handleToggleIdleNotify(_ sender: NSMenuItem) {
+        onToggleIdleNotify?()
+    }
+
+    @objc private func handleSelectIdleMinutes(_ sender: NSMenuItem) {
+        guard sender.tag >= Preferences.minIdleMinutes else { return }
+        onSelectIdleMinutes?(sender.tag)
+    }
+
+    @objc private func handleCustomIdleMinutes(_ sender: NSMenuItem) {
+        onRequestCustomIdleMinutes?()
+    }
+
+    @objc private func handleToggleSound(_ sender: NSMenuItem) {
+        onToggleSound?()
+    }
+
+    private func updateAppearance() {
+        let dark = isDarkMode
+        let label = "Notification settings"
+        setAccessibilityLabel(label)
+        if isIdleNotifyEnabled {
+            toolTip = "Settings — Notify while \(kT3AppName) is open after \(formatIdleMinutesLabel(selectedIdleMinutes)) idle"
+        } else {
+            toolTip = "Settings — Idle notifications while \(kT3AppName) is open: off"
+        }
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if let img = NSImage(systemSymbolName: "gearshape", accessibilityDescription: label) {
+                let cfg = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+                iconView.image = img.withSymbolConfiguration(cfg)
+            }
+
+            let baseAlpha: CGFloat = dark ? 0.095 : 0.055
+            let hoverAlpha: CGFloat = dark ? 0.16 : 0.10
+            let pressAlpha: CGFloat = dark ? 0.22 : 0.15
+            let baseColor: NSColor = dark ? .white : .black
+
+            if isPressed || menuOpen {
+                layer?.backgroundColor = baseColor.withAlphaComponent(pressAlpha).cgColor
+            } else if isHovered {
+                layer?.backgroundColor = baseColor.withAlphaComponent(hoverAlpha).cgColor
+            } else {
+                layer?.backgroundColor = baseColor.withAlphaComponent(baseAlpha).cgColor
+            }
+
+            layer?.borderWidth = 0.5
+            let borderAlpha: CGFloat = dark ? 0.14 : 0.11
+            layer?.borderColor = baseColor.withAlphaComponent(borderAlpha).cgColor
+            iconView.contentTintColor = (isHovered || menuOpen) ? .labelColor : .secondaryLabelColor
         }
     }
 }
@@ -3983,6 +4750,7 @@ final class DialogCardView: NSView {
     private let separator = NSView()
 
     let dismissButton: PillButton
+    let settingsButton: SettingsButton
     let soundButton: SoundToggleButton
     let remindButton: SplitRemindButton
     let showAppButton: PillButton
@@ -4025,6 +4793,12 @@ final class DialogCardView: NSView {
 
     init(prefs: Preferences) {
         self.dismissButton = PillButton(title: "Dismiss", style: .ghost)
+        self.settingsButton = SettingsButton(
+            isIdleNotifyEnabled: prefs.notifyWhenIdle,
+            selectedIdleMinutes: prefs.idleMinutes,
+            isSoundEnabled: prefs.soundEnabled,
+            selectedSoundName: prefs.soundName
+        )
         self.soundButton = SoundToggleButton(
             isSoundEnabled: prefs.soundEnabled,
             selectedSoundName: prefs.soundName
@@ -4059,6 +4833,7 @@ final class DialogCardView: NSView {
         separator.translatesAutoresizingMaskIntoConstraints = false
 
         dismissButton.translatesAutoresizingMaskIntoConstraints = false
+        settingsButton.translatesAutoresizingMaskIntoConstraints = false
         soundButton.translatesAutoresizingMaskIntoConstraints = false
         remindButton.translatesAutoresizingMaskIntoConstraints = false
         showAppButton.translatesAutoresizingMaskIntoConstraints = false
@@ -4066,6 +4841,7 @@ final class DialogCardView: NSView {
         let actionBar = NSView()
         actionBar.translatesAutoresizingMaskIntoConstraints = false
         actionBar.addSubview(dismissButton)
+        actionBar.addSubview(settingsButton)
         actionBar.addSubview(soundButton)
         actionBar.addSubview(remindButton)
         actionBar.addSubview(showAppButton)
@@ -4111,7 +4887,10 @@ final class DialogCardView: NSView {
 
             soundButton.trailingAnchor.constraint(equalTo: remindButton.leadingAnchor, constant: -8),
             soundButton.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
-            soundButton.leadingAnchor.constraint(greaterThanOrEqualTo: dismissButton.trailingAnchor, constant: 10),
+
+            settingsButton.trailingAnchor.constraint(equalTo: soundButton.leadingAnchor, constant: -8),
+            settingsButton.centerYAnchor.constraint(equalTo: actionBar.centerYAnchor),
+            settingsButton.leadingAnchor.constraint(greaterThanOrEqualTo: dismissButton.trailingAnchor, constant: 10),
         ])
 
         updateChromeAppearance()
@@ -4226,7 +5005,8 @@ final class DialogCardView: NSView {
             return
         }
         let maxVisibleH = maxMultiScrollVisibleHeight()
-        let fullWidth = max(464, bodyContainer.bounds.width > 10 ? bodyContainer.bounds.width : 464)
+        let defaultMultiWidth = kMultiPanelWidth - 32
+        let fullWidth = max(defaultMultiWidth, bodyContainer.bounds.width > 10 ? bodyContainer.bounds.width : defaultMultiWidth)
 
         // First measure at fullWidth to determine whether vertical scrolling is needed
         doc.frame = NSRect(x: 0, y: 0, width: fullWidth, height: max(doc.frame.height, 120))
@@ -4427,7 +5207,7 @@ final class DialogCardView: NSView {
                 isSending: sendingThreadIds.contains(item.id),
                 errorText: errorByThreadId[item.id],
                 isSingleMode: true,
-                contentWidth: 452 // 484 panel width - 32 horizontal padding
+                contentWidth: kSinglePanelWidth - 32
             )
             detailPanel.onDraftChange = { [weak self] tid, text in
                 self?.onDraftChange?(tid, text)
@@ -4524,7 +5304,7 @@ final class DialogCardView: NSView {
         headerView.addSubview(headerText)
 
         let rowSpacing: CGFloat = 6
-        let rowWidth: CGFloat = 464 // 496 panel width - 32 horizontal padding
+        let rowWidth: CGFloat = kMultiPanelWidth - 32
 
         let scrollView = ThreadListScrollView()
         scrollView.drawsBackground = false
@@ -4648,8 +5428,11 @@ final class DialogCardView: NSView {
 final class AgentNotifyController: NSObject, NSApplicationDelegate {
     private let options: CLIOptions
     private var prefs: Preferences
+    private var lastPrefsModDate: Date?
     private var soundOverrideMuted: Bool
     private var soundOverrideName: String?
+    private var idleOverrideDisabled: Bool
+    private var idleOverrideMinutes: Int?
     private var currentSound: NSSound?
     private var lastSoundPlayedAt: TimeInterval = 0
     private static let soundCooldown: TimeInterval = 1.5
@@ -4658,6 +5441,9 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     private var cardView: DialogCardView?
     private var snoozeTimer: Timer?
     private var nextSnoozeFireDate: Date?
+    private var idleCheckTimer: Timer?
+    private var isVerifyingIdlePromotion = false
+    private var idleVerifyGeneration: UInt64 = 0
     private var isHidingForSnooze = false
     private var hideGeneration: UInt64 = 0
     private var isVerifyingSnoozeFire = false
@@ -4668,6 +5454,8 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     private var isReconcilingStatus = false
     private var isDismissing = false
     private var isReminder = false
+    private var isPresentingSettingsAlert = false
+    private var suppressT3ActivationUntil: TimeInterval = 0
 
     private var currentItems: [QueueItem] = []
     private var expandedThreadId: String? = nil
@@ -4683,8 +5471,11 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     init(options: CLIOptions) {
         self.options = options
         self.prefs = Preferences.load()
+        self.lastPrefsModDate = Preferences.modificationDate()
         self.soundOverrideMuted = options.disableSound
         self.soundOverrideName = options.soundName
+        self.idleOverrideDisabled = options.disableIdleNotify
+        self.idleOverrideMinutes = options.idleMinutesOverride
         super.init()
     }
 
@@ -4696,22 +5487,173 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         soundOverrideName ?? prefs.soundName
     }
 
+    private var isIdleNotifyEnabled: Bool {
+        if idleOverrideDisabled { return false }
+        if idleOverrideMinutes != nil { return true }
+        return prefs.notifyWhenIdle
+    }
+
+    private var activeIdleMinutes: Int {
+        idleOverrideMinutes ?? prefs.idleMinutes
+    }
+
+    private var effectiveIdleThresholdSeconds: TimeInterval {
+        TimeInterval(activeIdleMinutes * options.idleScaleSeconds)
+    }
+
+    private var isIdleEligibleNow: Bool {
+        guard isIdleNotifyEnabled else { return false }
+        return currentSystemIdleSeconds() >= effectiveIdleThresholdSeconds
+    }
+
+    private func savePrefsAndSyncUI() {
+        prefs.save()
+        lastPrefsModDate = Preferences.modificationDate()
+        cardView?.remindButton.selectedMinutes = prefs.remindMinutes
+        syncSoundButtonState()
+        syncSettingsButtonState()
+    }
+
+    private func reloadPrefsFromDiskIfChanged() {
+        let currentMod = Preferences.modificationDate()
+        guard currentMod != lastPrefsModDate else { return }
+        lastPrefsModDate = currentMod
+        prefs = Preferences.load()
+        // Explicit on-disk updates (e.g. via CLI --set-idle-*) take precedence over inherited overrides.
+        idleOverrideDisabled = false
+        idleOverrideMinutes = nil
+        cardView?.remindButton.selectedMinutes = prefs.remindMinutes
+        syncSoundButtonState()
+        syncSettingsButtonState()
+    }
+
     private func syncSoundButtonState() {
         cardView?.soundButton.isSoundEnabled = isSoundEnabled
         cardView?.soundButton.selectedSoundName = activeSoundName
+        cardView?.settingsButton.isSoundEnabled = isSoundEnabled
+        cardView?.settingsButton.selectedSoundName = activeSoundName
     }
 
-    private func playNotificationSound(forcePreview: Bool = false) {
+    private func syncSettingsButtonState() {
+        cardView?.settingsButton.isIdleNotifyEnabled = isIdleNotifyEnabled
+        cardView?.settingsButton.selectedIdleMinutes = activeIdleMinutes
+        cardView?.settingsButton.isSoundEnabled = isSoundEnabled
+        cardView?.settingsButton.selectedSoundName = activeSoundName
+    }
+
+    private func handleToggleSoundAction() {
+        if isSoundEnabled {
+            prefs.soundEnabled = false
+            savePrefsAndSyncUI()
+        } else {
+            soundOverrideMuted = false
+            prefs.soundEnabled = true
+            savePrefsAndSyncUI()
+            playNotificationSound(forcePreview: true)
+        }
+    }
+
+    private func handleSelectSoundAction(_ name: String) {
+        soundOverrideMuted = false
+        soundOverrideName = nil
+        prefs.soundName = name
+        prefs.soundEnabled = true
+        savePrefsAndSyncUI()
+    }
+
+    private func handlePreviewSoundAction(_ name: String) {
+        playNotificationSound(named: name, forcePreview: true)
+    }
+
+    private func handleToggleIdleNotifyAction() {
+        let nextEnabled = !isIdleNotifyEnabled
+        idleOverrideDisabled = false
+        idleOverrideMinutes = nil
+        prefs.notifyWhenIdle = nextEnabled
+        savePrefsAndSyncUI()
+        applyIdlePreferenceChange()
+    }
+
+    private func handleSelectIdleMinutesAction(_ minutes: Int) {
+        idleOverrideDisabled = false
+        idleOverrideMinutes = nil
+        prefs.idleMinutes = Preferences.clampedIdleMinutes(minutes)
+        prefs.notifyWhenIdle = true
+        savePrefsAndSyncUI()
+        applyIdlePreferenceChange()
+    }
+
+    private func applyIdlePreferenceChange() {
+        let allItems = Store.withLock { Store.loadQueueUnlocked() }
+        if !isIdleNotifyEnabled {
+            let pending = Store.idlePendingItems(from: allItems)
+            if !pending.isEmpty {
+                let remaining = removeIdlePendingItems(ids: Set(pending.map(\.id)))
+                updateIdleMonitorState(from: remaining)
+                return
+            }
+        }
+        updateIdleMonitorState(from: allItems)
+    }
+
+    private func promptForCustomIdleMinutes() {
+        let alert = NSAlert()
+        alert.messageText = "Idle Time Before Notifying"
+        alert.informativeText = "Show notifications while \(kT3AppName) is open after the computer has been idle for this many minutes (\(Preferences.minIdleMinutes)–\(Preferences.maxIdleMinutes)):"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let accessory = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 28))
+        let input = NSTextField(frame: NSRect(x: 0, y: 2, width: 96, height: 24))
+        input.stringValue = "\(activeIdleMinutes)"
+        input.placeholderString = "\(kDefaultIdleMinutes)"
+        input.alignment = .right
+
+        let suffix = NSTextField(labelWithString: "minutes")
+        suffix.frame = NSRect(x: 104, y: 5, width: 104, height: 18)
+        suffix.font = NSFont.systemFont(ofSize: 13)
+        suffix.textColor = .secondaryLabelColor
+
+        accessory.addSubview(input)
+        accessory.addSubview(suffix)
+        alert.accessoryView = accessory
+        alert.window.initialFirstResponder = input
+        alert.window.level = .modalPanel
+
+        isPresentingSettingsAlert = true
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        isPresentingSettingsAlert = false
+        suppressT3ActivationUntil = Date().timeIntervalSince1970 + 0.6
+
+        guard response == .alertFirstButtonReturn else { return }
+
+        let trimmed = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let mins = Int(trimmed), mins >= Preferences.minIdleMinutes else { return }
+        handleSelectIdleMinutesAction(mins)
+    }
+
+    private func playNotificationSound(named overrideName: String? = nil, forcePreview: Bool = false) {
         guard forcePreview || isSoundEnabled else { return }
         let now = Date().timeIntervalSince1970
         if !forcePreview && (now - lastSoundPlayedAt) < Self.soundCooldown {
             return
         }
-        lastSoundPlayedAt = now
+        if !forcePreview {
+            lastSoundPlayedAt = now
+        }
 
-        let preferredName = activeSoundName
-        let baseSound = NSSound(named: NSSound.Name(preferredName))
-            ?? (preferredName != kDefaultSoundName ? NSSound(named: NSSound.Name(kDefaultSoundName)) : nil)
+        let preferredName = overrideName ?? activeSoundName
+        let systemPath = "/System/Library/Sounds/\(preferredName).aiff"
+        let baseSound: NSSound?
+        if FileManager.default.fileExists(atPath: systemPath),
+           let fileSound = NSSound(contentsOfFile: systemPath, byReference: true) {
+            baseSound = fileSound
+        } else {
+            baseSound = NSSound(named: NSSound.Name(preferredName))
+                ?? (preferredName != kDefaultSoundName ? NSSound(named: NSSound.Name(kDefaultSoundName)) : nil)
+        }
         guard let baseSound else { return }
         if let copy = baseSound.copy() as? NSSound {
             currentSound?.stop()
@@ -4747,8 +5689,12 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         }
 
         let initialItems: [QueueItem]
-        if !options.forceShow && isT3Frontmost() {
-            initialItems = Store.clearActiveItemsKeepingSnoozed()
+        if !options.forceShow && isT3Frontmost() && !isIdleEligibleNow {
+            if isIdleNotifyEnabled {
+                initialItems = Store.clearActiveItemsKeepingDeferred()
+            } else {
+                initialItems = Store.clearActiveAndIdlePendingKeepingSnoozed()
+            }
             if initialItems.isEmpty {
                 Darwin.exit(0)
             }
@@ -4806,18 +5752,31 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         }
 
         rescheduleNextSnoozeTimer(from: allItems)
+        updateIdleMonitorState(from: allItems)
 
         let activeItems = Store.activeItems(from: allItems)
-        if !activeItems.isEmpty && (options.forceShow || !isT3Frontmost()) {
+        if !activeItems.isEmpty && (options.forceShow || !isT3Frontmost() || isIdleEligibleNow) {
             let allReminded = activeItems.allSatisfy { $0.isReminded == true }
             presentOrUpdatePanel(items: activeItems, isReminder: allReminded, animateEntrance: true, anchorTop: false)
             enrichQueueInBackground(pruneRunningIfOlderThan: 5.0)
+        } else if activeItems.isEmpty
+            && Store.snoozedItems(from: allItems).isEmpty
+            && (Store.idlePendingItems(from: allItems).isEmpty || !isIdleNotifyEnabled) {
+            terminateImmediately(clearQueue: false)
         }
     }
 
     private func handleQueueReloadSignal() {
         guard !isDismissing else { return }
-        let allItems = Store.withLock { Store.loadQueueUnlocked() }
+        reloadPrefsFromDiskIfChanged()
+
+        var allItems = Store.withLock { Store.loadQueueUnlocked() }
+        if !isIdleNotifyEnabled {
+            let pending = Store.idlePendingItems(from: allItems)
+            if !pending.isEmpty {
+                allItems = removeIdlePendingItems(ids: Set(pending.map(\.id)))
+            }
+        }
         if allItems.isEmpty {
             fadeOutAndExit(clearQueue: false)
             return
@@ -4829,6 +5788,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         }
 
         rescheduleNextSnoozeTimer(from: allItems)
+        updateIdleMonitorState(from: allItems)
 
         let activeItems = Store.activeItems(from: allItems)
         if activeItems.isEmpty {
@@ -4844,14 +5804,20 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             terminateImmediately(clearQueue: true)
             return
         }
-        if !options.forceShow && isT3Frontmost() {
-            // Clear any active items that raced with T3 Code activation so they don't ghost later,
-            // while keeping snoozed reminders intact.
-            dismissVisibleItems()
+
+        let panelActivelyVisible = (panel?.isVisible == true && !isHidingForSnooze)
+        if !options.forceShow && isT3Frontmost() && !isIdleEligibleNow && !panelActivelyVisible {
+            // Clear any active items that raced with T3 Code activation while panel wasn't visible,
+            // while keeping snoozed reminders and idle-pending items intact.
+            let kept = Store.clearActiveItemsKeepingDeferred()
+            if kept.isEmpty {
+                fadeOutAndExit(clearQueue: false)
+            } else {
+                hidePanelAndKeepSnoozing(allItems: kept)
+            }
             return
         }
 
-        let panelActivelyVisible = (panel?.isVisible == true && !isHidingForSnooze)
         let previousById = Dictionary(uniqueKeysWithValues: currentItems.map { ($0.id, $0) })
         let hasNewOrUpdatedAlert = activeItems.contains { item in
             guard let prev = previousById[item.id] else { return true }
@@ -4926,36 +5892,39 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             card.remindButton.onSelectMinutes = { [weak self] minutes in
                 guard let self else { return }
                 self.prefs.remindMinutes = minutes
-                self.prefs.save()
+                self.savePrefsAndSyncUI()
                 self.scheduleSnooze(minutes: minutes)
             }
             card.soundButton.onToggle = { [weak self] in
-                guard let self else { return }
-                if self.isSoundEnabled {
-                    self.prefs.soundEnabled = false
-                    self.prefs.save()
-                    self.syncSoundButtonState()
-                } else {
-                    self.soundOverrideMuted = false
-                    self.prefs.soundEnabled = true
-                    self.prefs.save()
-                    self.syncSoundButtonState()
-                    self.playNotificationSound(forcePreview: true)
-                }
+                self?.handleToggleSoundAction()
             }
             card.soundButton.onSelectSound = { [weak self] name in
-                guard let self else { return }
-                self.soundOverrideMuted = false
-                self.soundOverrideName = nil
-                self.prefs.soundName = name
-                self.prefs.soundEnabled = true
-                self.prefs.save()
-                self.syncSoundButtonState()
-                self.playNotificationSound(forcePreview: true)
+                self?.handleSelectSoundAction(name)
+            }
+            card.soundButton.onPreviewSound = { [weak self] name in
+                self?.handlePreviewSoundAction(name)
+            }
+            card.settingsButton.onToggleIdleNotify = { [weak self] in
+                self?.handleToggleIdleNotifyAction()
+            }
+            card.settingsButton.onSelectIdleMinutes = { [weak self] minutes in
+                self?.handleSelectIdleMinutesAction(minutes)
+            }
+            card.settingsButton.onRequestCustomIdleMinutes = { [weak self] in
+                self?.promptForCustomIdleMinutes()
+            }
+            card.settingsButton.onToggleSound = { [weak self] in
+                self?.handleToggleSoundAction()
+            }
+            card.settingsButton.onSelectSound = { [weak self] name in
+                self?.handleSelectSoundAction(name)
+            }
+            card.settingsButton.onPreviewSound = { [weak self] name in
+                self?.handlePreviewSoundAction(name)
             }
 
             let p = FloatingDialogPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 484, height: 220),
+                contentRect: NSRect(x: 0, y: 0, width: kSinglePanelWidth, height: 220),
                 styleMask: [.nonactivatingPanel, .borderless, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
@@ -4978,6 +5947,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         guard let panel, let cardView else { return }
         cardView.remindButton.selectedMinutes = prefs.remindMinutes
         syncSoundButtonState()
+        syncSettingsButtonState()
         syncCardState(cardView)
 
         // Capture focused reply editor state in case a rebuild is required while typing
@@ -5094,7 +6064,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     }
 
     private func computePanelSize(for card: DialogCardView, itemCount: Int) -> NSSize {
-        let targetWidth: CGFloat = itemCount > 1 ? 496 : 484
+        let targetWidth: CGFloat = itemCount > 1 ? kMultiPanelWidth : kSinglePanelWidth
         if abs(card.frame.width - targetWidth) > 0.5 {
             card.frame.size.width = targetWidth
         }
@@ -5345,7 +6315,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 var current = Store.loadQueueUnlocked()
                 var changed = false
                 current.removeAll { item in
-                    guard item.snoozeUntil == nil && prunedIds.contains(item.id) else { return false }
+                    guard item.snoozeUntil == nil && item.idlePendingSince == nil && prunedIds.contains(item.id) else { return false }
                     let snapTime = snapshotUpdatedAt[item.id] ?? .infinity
                     if item.updatedAt <= snapTime + 0.001 {
                         changed = true
@@ -5495,13 +6465,13 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 if !prunedIds.isEmpty {
                     let before = current.count
                     current.removeAll { item in
-                        guard item.snoozeUntil == nil && prunedIds.contains(item.id) else { return false }
+                        guard item.snoozeUntil == nil && item.idlePendingSince == nil && prunedIds.contains(item.id) else { return false }
                         let snapTime = snapshotUpdatedAt[item.id] ?? .infinity
                         return item.updatedAt <= snapTime + 0.001
                     }
                     if current.count != before { changed = true }
                 }
-                for idx in current.indices where current[idx].snoozeUntil == nil {
+                for idx in current.indices where current[idx].snoozeUntil == nil && current[idx].idlePendingSince == nil {
                     let id = current[idx].id
                     if let newKind = upgradedKinds[id],
                        current[idx].kind != newKind,
@@ -5583,7 +6553,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         let future = snoozed.filter { ($0.snoozeUntil ?? 0) > now + Self.snoozeMaturityTolerance }
 
         if !matured.isEmpty {
-            if !options.forceShow && isT3Frontmost() {
+            if !options.forceShow && isT3Frontmost() && !isIdleEligibleNow {
                 hasDeferredMaturedReminders = true
             } else if !isVerifyingSnoozeFire {
                 DispatchQueue.main.async { [weak self] in
@@ -5606,6 +6576,294 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func stopIdleCheckTimer() {
+        idleCheckTimer?.invalidate()
+        idleCheckTimer = nil
+    }
+
+    private func updateIdleMonitorState(from allItems: [QueueItem]) {
+        guard isIdleNotifyEnabled else {
+            stopIdleCheckTimer()
+            return
+        }
+        let pendingIdle = Store.idlePendingItems(from: allItems)
+        let shouldMonitor = !pendingIdle.isEmpty || hasDeferredMaturedReminders
+        guard shouldMonitor else {
+            stopIdleCheckTimer()
+            return
+        }
+
+        if idleCheckTimer == nil {
+            idleCheckTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleIdleCheckTick()
+                }
+            }
+        }
+
+        if isIdleEligibleNow {
+            DispatchQueue.main.async { [weak self] in
+                self?.handleIdleCheckTick()
+            }
+        }
+    }
+
+    private func removeIdlePendingItems(ids: Set<String>) -> [QueueItem] {
+        guard !ids.isEmpty else { return Store.withLock { Store.loadQueueUnlocked() } }
+        return Store.withLock {
+            var current = Store.loadQueueUnlocked()
+            current.removeAll { $0.isIdlePending && ids.contains($0.id) }
+            Store.saveQueueUnlocked(current)
+            return Store.sortItems(current)
+        }
+    }
+
+    private func promoteIdlePendingItems(
+        pendingIds: Set<String>,
+        prunedIds: Set<String>,
+        upgradedKinds: [String: AlertKind],
+        snapshotUpdatedAt: [String: TimeInterval]
+    ) -> (allItems: [QueueItem], promotedCount: Int) {
+        Store.withLock {
+            var current = Store.loadQueueUnlocked()
+            var promotedCount = 0
+            current.removeAll { item in
+                guard item.isIdlePending && prunedIds.contains(item.id) else { return false }
+                let snapTime = snapshotUpdatedAt[item.id] ?? .infinity
+                return item.updatedAt <= snapTime + 0.001
+            }
+            for idx in current.indices {
+                let id = current[idx].id
+                guard current[idx].isIdlePending && pendingIds.contains(id) else { continue }
+                let snapTime = snapshotUpdatedAt[id] ?? .infinity
+                guard current[idx].updatedAt <= snapTime + 0.001 else { continue }
+                current[idx].idlePendingSince = nil
+                if let newKind = upgradedKinds[id] {
+                    current[idx].kind = newKind
+                }
+                promotedCount += 1
+            }
+            Store.saveQueueUnlocked(current)
+            return (Store.sortItems(current), promotedCount)
+        }
+    }
+
+    private func applyPromotedIdleItems(allItems: [QueueItem], promotedCount: Int) {
+        if allItems.isEmpty {
+            if panel?.isVisible == true {
+                fadeOutAndExit(clearQueue: false)
+            } else {
+                terminateImmediately(clearQueue: false)
+            }
+            return
+        }
+
+        rescheduleNextSnoozeTimer(from: allItems)
+        updateIdleMonitorState(from: allItems)
+
+        let activeItems = Store.activeItems(from: allItems)
+        if activeItems.isEmpty {
+            if panel?.isVisible == true {
+                hidePanelAndKeepSnoozing(allItems: allItems)
+            } else {
+                currentItems = []
+            }
+            return
+        }
+
+        guard promotedCount > 0 || panel?.isVisible == true else { return }
+
+        let panelActivelyVisible = (panel?.isVisible == true && !isHidingForSnooze)
+        hideGeneration &+= 1
+        isHidingForSnooze = false
+
+        let allReminded = activeItems.allSatisfy { $0.isReminded == true }
+        presentOrUpdatePanel(
+            items: activeItems,
+            isReminder: allReminded,
+            animateEntrance: !panelActivelyVisible,
+            anchorTop: panelActivelyVisible
+        )
+        if panelActivelyVisible && promotedCount > 0 {
+            playNotificationSound()
+        }
+        enrichQueueInBackground(pruneRunningIfOlderThan: 0)
+    }
+
+    private func verifyAndPromoteIdlePendingItems(_ pendingItems: [QueueItem]) {
+        guard !isDismissing, !isVerifyingIdlePromotion, !pendingItems.isEmpty else { return }
+        idleVerifyGeneration &+= 1
+        let verifyGen = idleVerifyGeneration
+        isVerifyingIdlePromotion = true
+
+        let cliPath = options.t3CLIPath
+        let previouslyObservedPending = sawPendingRequestIds
+        let pendingIds = Set(pendingItems.map(\.id))
+        let snapshotUpdatedAt = Dictionary(uniqueKeysWithValues: pendingItems.map { ($0.id, $0.updatedAt) })
+
+        Task.detached(priority: .userInitiated) {
+            var prunedIds = Set<String>()
+            var upgradedKinds: [String: AlertKind] = [:]
+            var observedPendingIds = Set<String>()
+
+            await withTaskGroup(of: (String, Bool, AlertKind?, Bool).self) { group in
+                for item in pendingItems {
+                    let hadObservedPending = previouslyObservedPending.contains(item.id)
+                    group.addTask {
+                        guard let info = fetchT3ThreadInfo(threadId: item.id, cliPath: cliPath) else {
+                            return (item.id, false, nil, false)
+                        }
+                        let pendingReqs = info.pendingRequestCount ?? 0
+                        if isThreadSuppressed(info) {
+                            return (item.id, true, nil, false)
+                        }
+                        if pendingReqs > 0 {
+                            return (item.id, false, item.kind == .ready ? .approval : nil, true)
+                        }
+                        if isThreadActivelyGoing(info) {
+                            let shouldPrune = (item.kind == .ready || item.kind == .approval || hadObservedPending)
+                            return (item.id, shouldPrune, nil, false)
+                        }
+                        return (item.id, false, nil, false)
+                    }
+                }
+                for await (id, prune, upgrade, sawPending) in group {
+                    if prune { prunedIds.insert(id) }
+                    if let upgrade { upgradedKinds[id] = upgrade }
+                    if sawPending { observedPendingIds.insert(id) }
+                }
+            }
+
+            let finalObservedPendingIds = observedPendingIds
+            let finalPrunedIds = prunedIds
+            let finalUpgradedKinds = upgradedKinds
+
+            await MainActor.run { [weak self] in
+                guard let self, !self.isDismissing else { return }
+                if self.idleVerifyGeneration == verifyGen {
+                    self.isVerifyingIdlePromotion = false
+                }
+                self.sawPendingRequestIds.formUnion(finalObservedPendingIds)
+                self.sawPendingRequestIds.subtract(finalPrunedIds)
+
+                if !self.options.forceShow && !self.isT3Running() {
+                    self.terminateImmediately(clearQueue: true)
+                    return
+                }
+
+                if !self.isIdleNotifyEnabled {
+                    let remaining = self.removeIdlePendingItems(ids: pendingIds)
+                    if remaining.isEmpty && self.panel?.isVisible != true {
+                        self.terminateImmediately(clearQueue: false)
+                        return
+                    }
+                    self.updateIdleMonitorState(from: remaining)
+                    return
+                }
+
+                let (updatedAll, promotedCount) = self.promoteIdlePendingItems(
+                    pendingIds: pendingIds,
+                    prunedIds: finalPrunedIds,
+                    upgradedKinds: finalUpgradedKinds,
+                    snapshotUpdatedAt: snapshotUpdatedAt
+                )
+                self.applyPromotedIdleItems(allItems: updatedAll, promotedCount: promotedCount)
+            }
+        }
+    }
+
+    private func handleIdleCheckTick() {
+        guard !isDismissing else { return }
+
+        if !options.forceShow && !isT3Running() {
+            terminateImmediately(clearQueue: true)
+            return
+        }
+
+        reloadPrefsFromDiskIfChanged()
+
+        var allItems = Store.withLock { Store.loadQueueUnlocked() }
+        if allItems.isEmpty {
+            stopIdleCheckTimer()
+            if panel?.isVisible != true {
+                terminateImmediately(clearQueue: false)
+            }
+            return
+        }
+
+        var pendingIdle = Store.idlePendingItems(from: allItems)
+        if pendingIdle.isEmpty && !hasDeferredMaturedReminders {
+            stopIdleCheckTimer()
+            return
+        }
+
+        if !isIdleNotifyEnabled {
+            if !pendingIdle.isEmpty {
+                let remaining = removeIdlePendingItems(ids: Set(pendingIdle.map(\.id)))
+                if remaining.isEmpty && panel?.isVisible != true {
+                    terminateImmediately(clearQueue: false)
+                    return
+                }
+            }
+            stopIdleCheckTimer()
+            return
+        }
+
+        let now = Date().timeIntervalSince1970
+        let idleNow = currentSystemIdleSeconds()
+        let threshold = effectiveIdleThresholdSeconds
+        let lastActivity = now - idleNow
+        let t3Frontmost = options.forceShow ? false : isT3Frontmost()
+
+        // If user actively interacted with the computer AFTER an event occurred while T3 Code
+        // was open (before the idle threshold was reached), discard that pending idle alert
+        // so already-seen threads don't surface later when the user eventually steps away.
+        if !pendingIdle.isEmpty && idleNow < threshold {
+            let activeGrace = min(2.0, max(0.5, threshold * 0.25))
+            var cancelledIds = Set<String>()
+            for item in pendingIdle {
+                if let since = item.idlePendingSince, lastActivity > since + activeGrace {
+                    cancelledIds.insert(item.id)
+                }
+            }
+            if !cancelledIds.isEmpty {
+                allItems = removeIdlePendingItems(ids: cancelledIds)
+                if allItems.isEmpty && panel?.isVisible != true {
+                    terminateImmediately(clearQueue: false)
+                    return
+                }
+                pendingIdle = Store.idlePendingItems(from: allItems)
+                if pendingIdle.isEmpty && !hasDeferredMaturedReminders {
+                    stopIdleCheckTimer()
+                    return
+                }
+            }
+        }
+
+        if idleNow >= threshold {
+            if hasDeferredMaturedReminders && !isVerifyingSnoozeFire {
+                hasDeferredMaturedReminders = false
+                handleSnoozeFired()
+            }
+            if !pendingIdle.isEmpty && !isVerifyingIdlePromotion {
+                verifyAndPromoteIdlePendingItems(pendingIdle)
+            }
+        } else if !t3Frontmost && !pendingIdle.isEmpty {
+            // T3 Code is no longer frontmost while idle < threshold:
+            // if user just interacted (e.g. switched apps), drop idle-pending items.
+            if idleNow < 5.0 {
+                let remaining = removeIdlePendingItems(ids: Set(pendingIdle.map(\.id)))
+                if remaining.isEmpty && panel?.isVisible != true {
+                    terminateImmediately(clearQueue: false)
+                    return
+                }
+                if Store.idlePendingItems(from: remaining).isEmpty && !hasDeferredMaturedReminders {
+                    stopIdleCheckTimer()
+                }
+            }
+        }
+    }
+
     private func hidePanelAndKeepSnoozing(allItems: [QueueItem]) {
         stopClockTimer()
         currentItems = []
@@ -5613,6 +6871,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         expandedThreadId = nil
 
         rescheduleNextSnoozeTimer(from: allItems)
+        updateIdleMonitorState(from: allItems)
 
         guard let panel, panel.isVisible else {
             isHidingForSnooze = false
@@ -5638,7 +6897,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             draftsByThreadId.removeValue(forKey: item.id)
             errorByThreadId.removeValue(forKey: item.id)
         }
-        let remaining = Store.clearActiveItemsKeepingSnoozed()
+        let remaining = Store.clearActiveAndIdlePendingKeepingSnoozed()
         if remaining.isEmpty {
             fadeOutAndExit(clearQueue: false)
         } else {
@@ -5720,6 +6979,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             return
         }
         rescheduleNextSnoozeTimer(from: allItems)
+        updateIdleMonitorState(from: allItems)
 
         let activeItems = Store.activeItems(from: allItems)
         if activeItems.isEmpty {
@@ -5776,9 +7036,10 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             return
         }
 
-        if !options.forceShow && isT3Frontmost() {
+        if !options.forceShow && isT3Frontmost() && !isIdleEligibleNow {
             hasDeferredMaturedReminders = true
             rescheduleNextSnoozeTimer(from: allItems)
+            updateIdleMonitorState(from: allItems)
             return
         }
 
@@ -5854,7 +7115,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                     return
                 }
 
-                if self.isT3Frontmost() {
+                if self.isT3Frontmost() && !self.isIdleEligibleNow {
                     let remaining = self.pruneMaturedOnly(
                         prunedIds: finalPrunedIds,
                         upgradedKinds: finalUpgradedKinds,
@@ -5868,6 +7129,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                         self.hasDeferredMaturedReminders = true
                     }
                     self.rescheduleNextSnoozeTimer(from: remaining)
+                    self.updateIdleMonitorState(from: remaining)
                     return
                 }
 
@@ -5918,11 +7180,14 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         isDismissing = true
         hideGeneration &+= 1
         snoozeVerifyGeneration &+= 1
+        idleVerifyGeneration &+= 1
         snoozeTimer?.invalidate()
         snoozeTimer = nil
         nextSnoozeFireDate = nil
+        stopIdleCheckTimer()
         isHidingForSnooze = false
         isVerifyingSnoozeFire = false
+        isVerifyingIdlePromotion = false
         hasDeferredMaturedReminders = false
         stopClockTimer()
         if clearQueue {
@@ -5941,11 +7206,14 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     private func terminateImmediately(clearQueue: Bool) {
         hideGeneration &+= 1
         snoozeVerifyGeneration &+= 1
+        idleVerifyGeneration &+= 1
         snoozeTimer?.invalidate()
         snoozeTimer = nil
         nextSnoozeFireDate = nil
+        stopIdleCheckTimer()
         isHidingForSnooze = false
         isVerifyingSnoozeFire = false
+        isVerifyingIdlePromotion = false
         hasDeferredMaturedReminders = false
         stopClockTimer()
         panel?.orderOut(nil)
@@ -5968,10 +7236,26 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         guard !options.forceShow else { return }
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         if app.bundleIdentifier == kT3BundleId {
+            if isPresentingSettingsAlert || Date().timeIntervalSince1970 < suppressT3ActivationUntil {
+                return
+            }
             dismissVisibleItems()
-        } else if hasDeferredMaturedReminders {
-            hasDeferredMaturedReminders = false
-            handleSnoozeFired()
+        } else {
+            if app.processIdentifier != getpid() && currentSystemIdleSeconds() < 5.0 {
+                let pending = Store.withLock { Store.idlePendingItems(from: Store.loadQueueUnlocked()) }
+                if !pending.isEmpty {
+                    let remaining = removeIdlePendingItems(ids: Set(pending.map(\.id)))
+                    if remaining.isEmpty && panel?.isVisible != true {
+                        terminateImmediately(clearQueue: false)
+                        return
+                    }
+                    updateIdleMonitorState(from: remaining)
+                }
+            }
+            if hasDeferredMaturedReminders {
+                hasDeferredMaturedReminders = false
+                handleSnoozeFired()
+            }
         }
     }
 
@@ -5991,6 +7275,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             return
         }
         rescheduleNextSnoozeTimer(from: allItems)
+        updateIdleMonitorState(from: allItems)
     }
 }
 

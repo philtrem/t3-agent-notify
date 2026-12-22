@@ -178,6 +178,9 @@ if [ "$EVENT" = "PreInvocation" ] || [ "$EVENT" = "UserPromptSubmit" ]; then
     if [ -n "${AGENT_NOTIFY_SOUND:-}" ]; then
       CMD+=(--sound "$AGENT_NOTIFY_SOUND")
     fi
+    if [ -n "${AGENT_NOTIFY_IDLE_MINUTES:-}" ]; then
+      CMD+=(--idle-minutes "$AGENT_NOTIFY_IDLE_MINUTES")
+    fi
     "${CMD[@]}" >/dev/null 2>&1 </dev/null || true
   fi
   emit_response
@@ -260,14 +263,6 @@ if [ -z "$APP_ASN" ]; then
   exit 0
 fi
 
-# Skip if T3 Code is already the frontmost application.
-FRONT_ASN="$(/usr/bin/lsappinfo front 2>/dev/null || true)"
-FRONT_BUNDLE="$(/usr/bin/lsappinfo info -only bundleid "$FRONT_ASN" 2>/dev/null || true)"
-if [[ "$FRONT_BUNDLE" == *"\"${BUNDLE_ID}\""* ]]; then
-  emit_response
-  exit 0
-fi
-
 # Per-thread debounce (keyed by thread + kind so approval -> ready or vice versa isn't dropped).
 SAFE_TID="$(printf '%s' "${THREAD_ID:-default}_${KIND}" | /usr/bin/tr -c 'A-Za-z0-9._-' '_')"
 DEBOUNCE_FILE="/tmp/t3-notify-debounce-${SAFE_TID}.last"
@@ -283,6 +278,8 @@ fi
 printf '%s\n' "$NOW" > "$DEBOUNCE_FILE" 2>/dev/null || true
 
 # Enqueue and display/update the centered T3 Code dialog detached.
+# Frontmost + idle-time checks (including deferring events that happen before the idle threshold
+# elapses) are handled inside agent-notify.
 if [ -x "$NOTIFY_BIN" ]; then
   CMD=("$NOTIFY_BIN" --detach --kind "$KIND" --t3-cli "$T3_CLI")
   if [ -n "$THREAD_ID" ]; then
@@ -300,9 +297,16 @@ if [ -x "$NOTIFY_BIN" ]; then
   if [ -n "${AGENT_NOTIFY_SOUND:-}" ]; then
     CMD+=(--sound "$AGENT_NOTIFY_SOUND")
   fi
+  if [ -n "${AGENT_NOTIFY_IDLE_MINUTES:-}" ]; then
+    CMD+=(--idle-minutes "$AGENT_NOTIFY_IDLE_MINUTES")
+  fi
   "${CMD[@]}" >/dev/null 2>&1 </dev/null || true
 else
-  /usr/bin/open -b "$BUNDLE_ID" >/dev/null 2>&1 || true
+  FRONT_ASN="$(/usr/bin/lsappinfo front 2>/dev/null || true)"
+  FRONT_BUNDLE="$(/usr/bin/lsappinfo info -only bundleid "$FRONT_ASN" 2>/dev/null || true)"
+  if [[ "$FRONT_BUNDLE" != *"\"${BUNDLE_ID}\""* ]]; then
+    /usr/bin/open -b "$BUNDLE_ID" >/dev/null 2>&1 || true
+  fi
 fi
 
 emit_response
