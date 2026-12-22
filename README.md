@@ -46,12 +46,12 @@
 | :---: | :--- | :--- |
 | **Stacking** | **Unified Floating Panel** | Single native AppKit `NSPanel` (`.nonactivatingPanel`) that adapts from a compact single-thread card to a scrollable multi-thread queue — no duplicate windows, no focus stealing. |
 | **Signal** | **T3 Code–Only Filtering** | Ignores standalone CLI, IDE, and Orca sessions, and stays out of your way while you're actively working in T3 Code. |
-| **Idle** | **Idle-Aware Alerts** | Still shows notifications (and plays sound when on) while T3 Code is open once your Mac has been idle for >= 5 minutes — including events that happened before the idle threshold elapsed. Configure or disable via the in-dialog Settings (`⚙`) menu, CLI flags, or `~/.config/agent-notify/prefs.json`. |
+| **Idle** | **Idle-Aware Alerts** | Still shows notifications (and plays sound when on) while T3 Code is open once your Mac has been hardware-idle (HID input) for >= 5 minutes — including events that happened before the idle threshold elapsed, while preserving unresolved approval/input prompts across activity in other threads. Configure (`1–30 min` presets or custom `1–1440 min`) or disable via the in-dialog Settings (`⚙`) menu, CLI flags, or `~/.config/agent-notify/prefs.json`. |
 | **Accuracy** | **Pre-Show & Live Verification** | Verifies `Stop` hooks against `t3 thread show --json` before alerting (no false popups while subagents or background tasks are still running) and reconciles visible items automatically. |
 | **Approvals** | **Live Approval Monitor** | Background `--monitor` watches active runs for pending approvals (`pendingRequestCount > 0`) and clears them automatically once resolved. |
 | **Flow** | **Inline Preview & Quick Reply** | Collapsed by default; expand any ready or input-needed thread to read the latest assistant message (with lightweight Markdown formatting) and reply directly via `t3 thread send`. |
-| **Snooze** | **Per-Thread Reminders** | `Remind in 2 / 5 / 15 / 30 min` (saved in `~/.config/agent-notify/prefs.json`). Each thread keeps its own countdown, survives switching to T3 Code or dismissing other threads, auto-clears if resumed/settled/archived, defers while T3 Code is frontmost, and stacks back into any open dialog when it fires. |
-| **Sound** | **Notification Bell & Mute Toggle** | Plays the native macOS `Pop` sound by default on alert entrance, stacked arrivals, and reminder wakes (with cooldown). Click the bell button in the action bar to mute/unmute, or pick from the curated macOS system sounds (with inline ▶ preview buttons) via right-click or the Settings (`⚙`) menu (persisted in `~/.config/agent-notify/prefs.json`). |
+| **Snooze** | **Per-Thread Reminders** | `Remind in 2 / 5 / 15 / 30 min` (saved in `~/.config/agent-notify/prefs.json`). Each thread keeps its own countdown, survives switching to T3 Code or dismissing other threads, auto-clears if resumed/settled/archived, defers while T3 Code is frontmost (firing once you switch away or go idle), and stacks back into any open dialog when it fires. |
+| **Sound** | **Notification Bell & Mute Toggle** | Plays the native macOS `Pop` sound by default on alert entrance, stacked arrivals, and reminder wakes (with cooldown). Click the bell (`🔔`) button in the action bar to mute/unmute, or pick from 12 curated macOS system sounds (with inline ▶ preview buttons) via right-click or the Settings (`⚙`) menu (persisted in `~/.config/agent-notify/prefs.json`). |
 | **Polish** | **First-Click Responsiveness** | `acceptsFirstMouse` and pass-through border chrome ensure every button responds on the very first click even while another app has focus. |
 
 ---
@@ -105,7 +105,7 @@ flowchart LR
     S -->|"Permission / Input / Secret"| Q["Shared Queue<br/>(/tmp/t3-notify-queue.json)"]
     V --> Q
     M --> Q
-    Q -->|"SIGUSR1"| D["Floating Panel Daemon<br/>(live stacking + per-thread snooze)"]
+    Q -->|"SIGUSR1"| D["Floating Panel Daemon<br/>(live stacking · idle deferral · snooze)"]
 ```
 
 ---
@@ -150,7 +150,7 @@ Point your provider hooks at `/bin/bash ~/.local/bin/focus-t3-code.sh`:
 | Provider | Config File | Command | Hook Events |
 | :--- | :--- | :--- | :--- |
 | **Antigravity** | `~/.gemini/config/hooks.json` | `/bin/bash ~/.local/bin/focus-t3-code.sh` | `PreInvocation`, `PreToolUse` (`ask_question\|ask_user_question\|.*request_secret.*`), `PostToolUse`, `Stop` |
-| **Claude** | `~/.claude/settings.json` | `/bin/bash ~/.local/bin/focus-t3-code.sh --provider claude` | `UserPromptSubmit`, `PermissionRequest`, `PreToolUse`, `PostToolUse`, `Elicitation`, `ElicitationResult`, `Stop`, `StopFailure`, `SessionEnd` |
+| **Claude** | `~/.claude/settings.json` | `/bin/bash ~/.local/bin/focus-t3-code.sh --provider claude` | `UserPromptSubmit`, `PermissionRequest`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Elicitation`, `ElicitationResult`, `Stop`, `StopFailure`, `SessionEnd` |
 | **Codex** | `~/.codex/hooks.json` | `/bin/bash ~/.local/bin/focus-t3-code.sh --provider codex` | `UserPromptSubmit`, `PermissionRequest`, `PreToolUse`, `PostToolUse`, `Stop`, `Interrupt` |
 
 ---
@@ -159,7 +159,7 @@ Point your provider hooks at `/bin/bash ~/.local/bin/focus-t3-code.sh`:
 
 | Path | Description |
 | :--- | :--- |
-| [`src/main.swift`](src/main.swift) | Native macOS AppKit dialog daemon, pre-show verifier, per-thread snooze scheduler, and approval monitor |
+| [`src/main.swift`](src/main.swift) | Native macOS AppKit dialog daemon, pre-show verifier, idle-aware deferral, per-thread snooze scheduler, settings/sound controls, and approval monitor |
 | [`scripts/focus-t3-code.sh`](scripts/focus-t3-code.sh) | Unified lifecycle hook script for Antigravity, Claude, and Codex |
 | [`install.sh`](install.sh) | Compiles `agent-notify` to `~/.local/bin/agent-notify` and installs symlinks |
 | [`docs/`](docs/) | Theme-adaptive hero showcase (`hero-dark.png`, `hero-light.png`) and UI screenshots |
