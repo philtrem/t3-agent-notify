@@ -868,9 +868,33 @@ func isT3FrontmostCLI() -> Bool {
 
 func currentSystemIdleSeconds() -> TimeInterval {
     guard let anyEvent = CGEventType(rawValue: ~0) else { return 0 }
-    let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+    // Use .hidSystemState so only hardware input (keyboard, mouse, trackpad, scroll)
+    // resets idle time; .combinedSessionState also resets on synthetic WindowServer
+    // events like mouseEntered/mouseExited when UI updates under a stationary cursor.
+    let seconds = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyEvent)
     guard seconds.isFinite && seconds >= 0 else { return 0 }
     return seconds
+}
+
+func idlePendingActiveCancelWindow(forThreshold threshold: TimeInterval) -> TimeInterval {
+    min(max(threshold, 1.0), 15 * 60.0)
+}
+
+func shouldCancelIdlePendingItem(
+    _ item: QueueItem,
+    lastActivity: TimeInterval,
+    idleNow: TimeInterval,
+    threshold: TimeInterval
+) -> Bool {
+    // Blocked alerts (approval/input/secret) should never be dropped just because the user
+    // moved the mouse or typed in another thread; they clear once resolved or settled.
+    guard item.kind == .ready,
+          let since = item.idlePendingSince,
+          idleNow < threshold else {
+        return false
+    }
+    let cancelWindow = idlePendingActiveCancelWindow(forThreshold: threshold)
+    return lastActivity > since + cancelWindow
 }
 
 enum EnqueueEligibility {
@@ -1931,9 +1955,166 @@ extension NSView {
     }
 }
 
+enum NeutralButtonPalette {
+    // Action-bar secondary controls (Settings, Sound, Remind):
+    // Pure neutral grays (zero color cast) with unbroken 1pt borders.
+    // Dark mode hovers darker (subtle dark black); Light mode hovers subtle light gray.
+    static func actionFill(dark: Bool, hovered: Bool, pressed: Bool, muted: Bool = false) -> NSColor {
+        if dark {
+            if pressed {
+                return NSColor(white: 0.095, alpha: 0.94)
+            } else if hovered {
+                return NSColor(white: 0.135, alpha: 0.90)
+            } else if muted {
+                return NSColor(white: 0.175, alpha: 0.75)
+            } else {
+                return NSColor(white: 0.215, alpha: 0.86)
+            }
+        } else {
+            if pressed {
+                return NSColor(white: 0.865, alpha: 1.0)
+            } else if hovered {
+                return NSColor(white: 0.915, alpha: 1.0)
+            } else if muted {
+                return NSColor(white: 0.960, alpha: 1.0)
+            } else {
+                return .white
+            }
+        }
+    }
+
+    static func actionSegmentHoverFill(dark: Bool) -> NSColor {
+        dark
+            ? NSColor(white: 0.135, alpha: 0.90)
+            : NSColor(white: 0.915, alpha: 1.0)
+    }
+
+    static func actionSegmentPressFill(dark: Bool) -> NSColor {
+        dark
+            ? NSColor(white: 0.095, alpha: 0.94)
+            : NSColor(white: 0.865, alpha: 1.0)
+    }
+
+    static func actionBorder(dark: Bool, hovered: Bool, pressed: Bool, muted: Bool = false) -> NSColor {
+        if dark {
+            if pressed {
+                return NSColor(white: 1.0, alpha: 0.16)
+            } else if hovered {
+                return NSColor(white: 1.0, alpha: 0.13)
+            } else if muted {
+                return NSColor(white: 1.0, alpha: 0.07)
+            } else {
+                return NSColor(white: 1.0, alpha: 0.10)
+            }
+        } else {
+            if pressed {
+                return NSColor(white: 0.0, alpha: 0.20)
+            } else if hovered {
+                return NSColor(white: 0.0, alpha: 0.15)
+            } else if muted {
+                return NSColor(white: 0.0, alpha: 0.08)
+            } else {
+                return NSColor(white: 0.0, alpha: 0.11)
+            }
+        }
+    }
+
+    // Inline Play preview button inside SoundMenuItemView (inverted/brighter against the dark hovered row)
+    static func menuPlayFill(dark: Bool, hovered: Bool, pressed: Bool) -> NSColor {
+        if dark {
+            if pressed {
+                return NSColor(white: 0.40, alpha: 1.0)
+            } else if hovered {
+                return NSColor(white: 0.34, alpha: 1.0)
+            } else {
+                return NSColor(white: 0.29, alpha: 1.0)
+            }
+        } else {
+            if pressed {
+                return NSColor(white: 0.91, alpha: 1.0)
+            } else {
+                return .white
+            }
+        }
+    }
+
+    static func menuPlayBorder(dark: Bool, hovered: Bool, pressed: Bool) -> NSColor {
+        if dark {
+            if pressed {
+                return NSColor(white: 1.0, alpha: 0.24)
+            } else if hovered {
+                return NSColor(white: 1.0, alpha: 0.19)
+            } else {
+                return NSColor(white: 1.0, alpha: 0.14)
+            }
+        } else {
+            if pressed {
+                return NSColor(white: 0.0, alpha: 0.24)
+            } else if hovered {
+                return NSColor(white: 0.0, alpha: 0.19)
+            } else {
+                return NSColor(white: 0.0, alpha: 0.13)
+            }
+        }
+    }
+
+    static func divider(dark: Bool) -> NSColor {
+        dark
+            ? NSColor(white: 1.0, alpha: 0.12)
+            : NSColor(white: 0.0, alpha: 0.11)
+    }
+
+    static func iconColor(dark: Bool, active: Bool, muted: Bool = false) -> NSColor {
+        if dark {
+            if muted {
+                return active
+                    ? NSColor(white: 0.78, alpha: 1.0)
+                    : NSColor(white: 0.58, alpha: 1.0)
+            }
+            return active
+                ? .white
+                : NSColor(white: 0.85, alpha: 1.0)
+        } else {
+            if muted {
+                return active
+                    ? NSColor(white: 0.35, alpha: 1.0)
+                    : NSColor(white: 0.58, alpha: 1.0)
+            }
+            return active
+                ? NSColor(white: 0.08, alpha: 1.0)
+                : NSColor(white: 0.20, alpha: 1.0)
+        }
+    }
+}
+
 @MainActor
 final class PassThroughView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+final class RoundedBorderOverlayView: NSView {
+    var cornerRadius: CGFloat = 8
+    var borderWidth: CGFloat = 1.0
+    var strokeColor: NSColor = .clear {
+        didSet { needsDisplay = true }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let inset = borderWidth / 2.0
+        let rect = bounds.insetBy(dx: inset, dy: inset)
+        guard rect.width > 0, rect.height > 0 else { return }
+        let path = NSBezierPath(
+            roundedRect: rect,
+            xRadius: max(0, cornerRadius - inset),
+            yRadius: max(0, cornerRadius - inset)
+        )
+        path.lineWidth = borderWidth
+        strokeColor.setStroke()
+        path.stroke()
+    }
 }
 
 @MainActor
@@ -2089,6 +2270,8 @@ final class PillButton: NSView {
 
 @MainActor
 final class SplitRemindButton: NSView {
+    private let clipContainer = NSView()
+    private let borderOverlay = RoundedBorderOverlayView()
     private let mainSegment = NSView()
     private let divider = NSView()
     private let chevronSegment = NSView()
@@ -2117,9 +2300,15 @@ final class SplitRemindButton: NSView {
         self.selectedMinutes = selectedMinutes
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
+
+        clipContainer.wantsLayer = true
+        clipContainer.layer?.cornerRadius = 8
+        clipContainer.layer?.masksToBounds = true
+        clipContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        borderOverlay.cornerRadius = 8
+        borderOverlay.borderWidth = 1.0
+        borderOverlay.translatesAutoresizingMaskIntoConstraints = false
 
         mainSegment.wantsLayer = true
         mainSegment.translatesAutoresizingMaskIntoConstraints = false
@@ -2128,9 +2317,11 @@ final class SplitRemindButton: NSView {
         chevronSegment.wantsLayer = true
         chevronSegment.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(mainSegment)
-        addSubview(divider)
-        addSubview(chevronSegment)
+        addSubview(clipContainer)
+        clipContainer.addSubview(mainSegment)
+        clipContainer.addSubview(divider)
+        clipContainer.addSubview(chevronSegment)
+        addSubview(borderOverlay)
 
         if let clockImg = NSImage(systemSymbolName: "clock", accessibilityDescription: "Remind") {
             let cfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
@@ -2160,9 +2351,19 @@ final class SplitRemindButton: NSView {
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: 32),
 
-            mainSegment.leadingAnchor.constraint(equalTo: leadingAnchor),
-            mainSegment.topAnchor.constraint(equalTo: topAnchor),
-            mainSegment.bottomAnchor.constraint(equalTo: bottomAnchor),
+            clipContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+            clipContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+            clipContainer.topAnchor.constraint(equalTo: topAnchor),
+            clipContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            borderOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
+            borderOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
+            borderOverlay.topAnchor.constraint(equalTo: topAnchor),
+            borderOverlay.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            mainSegment.leadingAnchor.constraint(equalTo: clipContainer.leadingAnchor),
+            mainSegment.topAnchor.constraint(equalTo: clipContainer.topAnchor),
+            mainSegment.bottomAnchor.constraint(equalTo: clipContainer.bottomAnchor),
 
             iconView.leadingAnchor.constraint(equalTo: mainSegment.leadingAnchor, constant: 10),
             iconView.centerYAnchor.constraint(equalTo: mainSegment.centerYAnchor),
@@ -2176,12 +2377,12 @@ final class SplitRemindButton: NSView {
             divider.leadingAnchor.constraint(equalTo: mainSegment.trailingAnchor),
             divider.widthAnchor.constraint(equalToConstant: 1),
             divider.heightAnchor.constraint(equalToConstant: 16),
-            divider.centerYAnchor.constraint(equalTo: centerYAnchor),
+            divider.centerYAnchor.constraint(equalTo: clipContainer.centerYAnchor),
 
             chevronSegment.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
-            chevronSegment.trailingAnchor.constraint(equalTo: trailingAnchor),
-            chevronSegment.topAnchor.constraint(equalTo: topAnchor),
-            chevronSegment.bottomAnchor.constraint(equalTo: bottomAnchor),
+            chevronSegment.trailingAnchor.constraint(equalTo: clipContainer.trailingAnchor),
+            chevronSegment.topAnchor.constraint(equalTo: clipContainer.topAnchor),
+            chevronSegment.bottomAnchor.constraint(equalTo: clipContainer.bottomAnchor),
             chevronSegment.widthAnchor.constraint(equalToConstant: 26),
 
             chevronView.centerXAnchor.constraint(equalTo: chevronSegment.centerXAnchor),
@@ -2311,36 +2512,33 @@ final class SplitRemindButton: NSView {
     }
 
     private func updateAppearance() {
-        guard let layer else { return }
         let dark = isDarkMode
+        let anyPressed = pressedSegment != nil || menuOpen
+        let anyHovered = hoveredSegment != nil
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let baseBg = dark ? NSColor.white.withAlphaComponent(0.095) : NSColor.black.withAlphaComponent(0.055)
-            let hoverOverlay = dark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.055)
-            let pressOverlay = dark ? NSColor.white.withAlphaComponent(0.15) : NSColor.black.withAlphaComponent(0.11)
-
-            layer.backgroundColor = baseBg.cgColor
-            layer.borderWidth = 0.5
-            layer.borderColor = dark ? NSColor.white.withAlphaComponent(0.14).cgColor : NSColor.black.withAlphaComponent(0.11).cgColor
-            divider.layer?.backgroundColor = dark ? NSColor.white.withAlphaComponent(0.16).cgColor : NSColor.black.withAlphaComponent(0.12).cgColor
+            clipContainer.layer?.backgroundColor = NeutralButtonPalette.actionFill(dark: dark, hovered: false, pressed: false).cgColor
+            borderOverlay.strokeColor = NeutralButtonPalette.actionBorder(dark: dark, hovered: anyHovered, pressed: anyPressed)
+            divider.layer?.backgroundColor = NeutralButtonPalette.divider(dark: dark).cgColor
 
             if pressedSegment == .main {
-                mainSegment.layer?.backgroundColor = pressOverlay.cgColor
+                mainSegment.layer?.backgroundColor = NeutralButtonPalette.actionSegmentPressFill(dark: dark).cgColor
             } else if hoveredSegment == .main {
-                mainSegment.layer?.backgroundColor = hoverOverlay.cgColor
+                mainSegment.layer?.backgroundColor = NeutralButtonPalette.actionSegmentHoverFill(dark: dark).cgColor
             } else {
                 mainSegment.layer?.backgroundColor = NSColor.clear.cgColor
             }
 
             if pressedSegment == .chevron || menuOpen {
-                chevronSegment.layer?.backgroundColor = pressOverlay.cgColor
+                chevronSegment.layer?.backgroundColor = NeutralButtonPalette.actionSegmentPressFill(dark: dark).cgColor
             } else if hoveredSegment == .chevron {
-                chevronSegment.layer?.backgroundColor = hoverOverlay.cgColor
+                chevronSegment.layer?.backgroundColor = NeutralButtonPalette.actionSegmentHoverFill(dark: dark).cgColor
             } else {
                 chevronSegment.layer?.backgroundColor = NSColor.clear.cgColor
             }
 
-            iconView.contentTintColor = (hoveredSegment == .main) ? .labelColor : .secondaryLabelColor
-            chevronView.contentTintColor = (hoveredSegment == .chevron || menuOpen) ? .labelColor : .secondaryLabelColor
+            iconView.contentTintColor = NeutralButtonPalette.iconColor(dark: dark, active: hoveredSegment == .main || pressedSegment == .main)
+            titleLabel.textColor = NeutralButtonPalette.iconColor(dark: dark, active: hoveredSegment == .main || pressedSegment == .main)
+            chevronView.contentTintColor = NeutralButtonPalette.iconColor(dark: dark, active: hoveredSegment == .chevron || pressedSegment == .chevron || menuOpen)
         }
     }
 }
@@ -2526,46 +2724,17 @@ final class SoundMenuItemView: NSView {
             rowPath.fill()
         }
 
-        let playFill: NSColor
-        let playBorder: NSColor
-        let iconColor: NSColor
-        if dark {
-            if isPlayPressed {
-                playFill = NSColor(srgbRed: 0.388, green: 0.404, blue: 0.455, alpha: 1.0)
-                playBorder = NSColor(srgbRed: 0.490, green: 0.506, blue: 0.565, alpha: 1.0)
-                iconColor = .white
-            } else if isPlayHovered {
-                playFill = NSColor(srgbRed: 0.333, green: 0.345, blue: 0.388, alpha: 1.0)
-                playBorder = NSColor(srgbRed: 0.427, green: 0.443, blue: 0.498, alpha: 1.0)
-                iconColor = .white
-            } else {
-                playFill = NSColor(srgbRed: 0.282, green: 0.290, blue: 0.325, alpha: 1.0)
-                playBorder = NSColor(srgbRed: 0.373, green: 0.384, blue: 0.431, alpha: 1.0)
-                iconColor = NSColor(srgbRed: 0.941, green: 0.945, blue: 0.961, alpha: 1.0)
-            }
-        } else {
-            if isPlayPressed {
-                playFill = NSColor(srgbRed: 0.914, green: 0.922, blue: 0.941, alpha: 1.0)
-                playBorder = NSColor(srgbRed: 0.549, green: 0.565, blue: 0.612, alpha: 1.0)
-                iconColor = .black
-            } else if isPlayHovered {
-                playFill = .white
-                playBorder = NSColor(srgbRed: 0.620, green: 0.635, blue: 0.682, alpha: 1.0)
-                iconColor = NSColor(srgbRed: 0.067, green: 0.067, blue: 0.075, alpha: 1.0)
-            } else {
-                playFill = .white
-                playBorder = NSColor(srgbRed: 0.769, green: 0.780, blue: 0.816, alpha: 1.0)
-                iconColor = NSColor(srgbRed: 0.184, green: 0.192, blue: 0.216, alpha: 1.0)
-            }
-        }
+        let playFill = NeutralButtonPalette.menuPlayFill(dark: dark, hovered: isPlayHovered, pressed: isPlayPressed)
+        let playBorder = NeutralButtonPalette.menuPlayBorder(dark: dark, hovered: isPlayHovered, pressed: isPlayPressed)
+        let iconColor = NeutralButtonPalette.iconColor(dark: dark, active: isPlayHovered || isPlayPressed)
 
         let playRect = playButtonRect
         let pPath = NSBezierPath(roundedRect: playRect, xRadius: 5.5, yRadius: 5.5)
         playFill.setFill()
         pPath.fill()
 
-        let strokePath = NSBezierPath(roundedRect: playRect.insetBy(dx: 0.25, dy: 0.25), xRadius: 5.25, yRadius: 5.25)
-        strokePath.lineWidth = 0.5
+        let strokePath = NSBezierPath(roundedRect: playRect.insetBy(dx: 0.5, dy: 0.5), xRadius: 5.0, yRadius: 5.0)
+        strokePath.lineWidth = 1.0
         playBorder.setStroke()
         strokePath.stroke()
 
@@ -2608,10 +2777,6 @@ final class SoundToggleButton: NSView {
         self.isSoundEnabled = isSoundEnabled
         self.selectedSoundName = selectedSoundName
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
 
         iconView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(iconView)
@@ -2753,31 +2918,32 @@ final class SoundToggleButton: NSView {
                 iconView.image = img.withSymbolConfiguration(cfg)
             }
 
-            let baseAlpha: CGFloat = isSoundEnabled ? (dark ? 0.095 : 0.055) : (dark ? 0.045 : 0.025)
-            let hoverAlpha: CGFloat = dark ? 0.16 : 0.10
-            let pressAlpha: CGFloat = dark ? 0.22 : 0.15
-            let baseColor: NSColor = dark ? .white : .black
-
-            if isPressed || menuOpen {
-                layer?.backgroundColor = baseColor.withAlphaComponent(pressAlpha).cgColor
-            } else if isHovered {
-                layer?.backgroundColor = baseColor.withAlphaComponent(hoverAlpha).cgColor
-            } else {
-                layer?.backgroundColor = baseColor.withAlphaComponent(baseAlpha).cgColor
-            }
-
-            layer?.borderWidth = 0.5
-            let borderAlpha: CGFloat = isSoundEnabled
-                ? (dark ? 0.14 : 0.11)
-                : (dark ? 0.09 : 0.07)
-            layer?.borderColor = baseColor.withAlphaComponent(borderAlpha).cgColor
-
-            if isSoundEnabled {
-                iconView.contentTintColor = (isHovered || menuOpen) ? .labelColor : .secondaryLabelColor
-            } else {
-                iconView.contentTintColor = (isHovered || menuOpen) ? .secondaryLabelColor : .tertiaryLabelColor
-            }
+            let active = isPressed || menuOpen
+            let muted = !isSoundEnabled
+            iconView.contentTintColor = NeutralButtonPalette.iconColor(
+                dark: dark,
+                active: isHovered || active,
+                muted: muted
+            )
         }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = isDarkMode
+        let active = isPressed || menuOpen
+        let muted = !isSoundEnabled
+        let fill = NeutralButtonPalette.actionFill(dark: dark, hovered: isHovered, pressed: active, muted: muted)
+        let border = NeutralButtonPalette.actionBorder(dark: dark, hovered: isHovered, pressed: active, muted: muted)
+
+        let fillPath = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
+        fill.setFill()
+        fillPath.fill()
+
+        let strokePath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7.5, yRadius: 7.5)
+        strokePath.lineWidth = 1.0
+        border.setStroke()
+        strokePath.stroke()
     }
 }
 
@@ -2820,10 +2986,6 @@ final class SettingsButton: NSView {
         self.isSoundEnabled = isSoundEnabled
         self.selectedSoundName = selectedSoundName
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
 
         iconView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(iconView)
@@ -3022,24 +3184,29 @@ final class SettingsButton: NSView {
                 iconView.image = img.withSymbolConfiguration(cfg)
             }
 
-            let baseAlpha: CGFloat = dark ? 0.095 : 0.055
-            let hoverAlpha: CGFloat = dark ? 0.16 : 0.10
-            let pressAlpha: CGFloat = dark ? 0.22 : 0.15
-            let baseColor: NSColor = dark ? .white : .black
-
-            if isPressed || menuOpen {
-                layer?.backgroundColor = baseColor.withAlphaComponent(pressAlpha).cgColor
-            } else if isHovered {
-                layer?.backgroundColor = baseColor.withAlphaComponent(hoverAlpha).cgColor
-            } else {
-                layer?.backgroundColor = baseColor.withAlphaComponent(baseAlpha).cgColor
-            }
-
-            layer?.borderWidth = 0.5
-            let borderAlpha: CGFloat = dark ? 0.14 : 0.11
-            layer?.borderColor = baseColor.withAlphaComponent(borderAlpha).cgColor
-            iconView.contentTintColor = (isHovered || menuOpen) ? .labelColor : .secondaryLabelColor
+            let active = isPressed || menuOpen
+            iconView.contentTintColor = NeutralButtonPalette.iconColor(
+                dark: dark,
+                active: isHovered || active
+            )
         }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let dark = isDarkMode
+        let active = isPressed || menuOpen
+        let fill = NeutralButtonPalette.actionFill(dark: dark, hovered: isHovered, pressed: active)
+        let border = NeutralButtonPalette.actionBorder(dark: dark, hovered: isHovered, pressed: active)
+
+        let fillPath = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
+        fill.setFill()
+        fillPath.fill()
+
+        let strokePath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7.5, yRadius: 7.5)
+        strokePath.lineWidth = 1.0
+        border.setStroke()
+        strokePath.stroke()
     }
 }
 
@@ -5442,6 +5609,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
     private var snoozeTimer: Timer?
     private var nextSnoozeFireDate: Date?
     private var idleCheckTimer: Timer?
+    private var backgroundTimerActivity: NSObjectProtocol?
     private var isVerifyingIdlePromotion = false
     private var idleVerifyGeneration: UInt64 = 0
     private var isHidingForSnooze = false
@@ -6537,6 +6705,21 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
 
     private static let snoozeMaturityTolerance: TimeInterval = 0.25
 
+    private func syncBackgroundTimerActivity() {
+        let needsActivity = (snoozeTimer != nil || idleCheckTimer != nil || hasDeferredMaturedReminders)
+        if needsActivity {
+            if backgroundTimerActivity == nil {
+                backgroundTimerActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep],
+                    reason: "Waiting for agent-notify idle or reminder timer"
+                )
+            }
+        } else if let token = backgroundTimerActivity {
+            ProcessInfo.processInfo.endActivity(token)
+            backgroundTimerActivity = nil
+        }
+    }
+
     private func rescheduleNextSnoozeTimer(from allItems: [QueueItem]) {
         snoozeTimer?.invalidate()
         snoozeTimer = nil
@@ -6546,6 +6729,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         let snoozed = Store.snoozedItems(from: allItems)
         guard !snoozed.isEmpty else {
             hasDeferredMaturedReminders = false
+            syncBackgroundTimerActivity()
             return
         }
 
@@ -6574,11 +6758,13 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        syncBackgroundTimerActivity()
     }
 
     private func stopIdleCheckTimer() {
         idleCheckTimer?.invalidate()
         idleCheckTimer = nil
+        syncBackgroundTimerActivity()
     }
 
     private func updateIdleMonitorState(from allItems: [QueueItem]) {
@@ -6594,12 +6780,15 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         }
 
         if idleCheckTimer == nil {
-            idleCheckTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     self?.handleIdleCheckTick()
                 }
             }
+            timer.tolerance = 0.2
+            idleCheckTimer = timer
         }
+        syncBackgroundTimerActivity()
 
         if isIdleEligibleNow {
             DispatchQueue.main.async { [weak self] in
@@ -6815,14 +7004,19 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         let lastActivity = now - idleNow
         let t3Frontmost = options.forceShow ? false : isT3Frontmost()
 
-        // If user actively interacted with the computer AFTER an event occurred while T3 Code
-        // was open (before the idle threshold was reached), discard that pending idle alert
-        // so already-seen threads don't surface later when the user eventually steps away.
+        // If the user remains continuously active well past the event without going idle,
+        // expire stale .ready alerts so old threads don't resurface much later. Brief
+        // nudges or finishing work in another thread within the active window stay queued,
+        // and blocked alerts (.approval/.input/.secret) are never cancelled by activity.
         if !pendingIdle.isEmpty && idleNow < threshold {
-            let activeGrace = min(2.0, max(0.5, threshold * 0.25))
             var cancelledIds = Set<String>()
             for item in pendingIdle {
-                if let since = item.idlePendingSince, lastActivity > since + activeGrace {
+                if shouldCancelIdlePendingItem(
+                    item,
+                    lastActivity: lastActivity,
+                    idleNow: idleNow,
+                    threshold: threshold
+                ) {
                     cancelledIds.insert(item.id)
                 }
             }
@@ -6850,15 +7044,19 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             }
         } else if !t3Frontmost && !pendingIdle.isEmpty {
             // T3 Code is no longer frontmost while idle < threshold:
-            // if user just interacted (e.g. switched apps), drop idle-pending items.
+            // if user just interacted (e.g. switched apps), drop idle-pending .ready items
+            // while keeping blocked approval/input/secret alerts intact.
             if idleNow < 5.0 {
-                let remaining = removeIdlePendingItems(ids: Set(pendingIdle.map(\.id)))
-                if remaining.isEmpty && panel?.isVisible != true {
-                    terminateImmediately(clearQueue: false)
-                    return
-                }
-                if Store.idlePendingItems(from: remaining).isEmpty && !hasDeferredMaturedReminders {
-                    stopIdleCheckTimer()
+                let droppableReadyIds = Set(pendingIdle.filter { $0.kind == .ready }.map(\.id))
+                if !droppableReadyIds.isEmpty {
+                    let remaining = removeIdlePendingItems(ids: droppableReadyIds)
+                    if remaining.isEmpty && panel?.isVisible != true {
+                        terminateImmediately(clearQueue: false)
+                        return
+                    }
+                    if Store.idlePendingItems(from: remaining).isEmpty && !hasDeferredMaturedReminders {
+                        stopIdleCheckTimer()
+                    }
                 }
             }
         }
@@ -7184,11 +7382,11 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         snoozeTimer?.invalidate()
         snoozeTimer = nil
         nextSnoozeFireDate = nil
+        hasDeferredMaturedReminders = false
         stopIdleCheckTimer()
         isHidingForSnooze = false
         isVerifyingSnoozeFire = false
         isVerifyingIdlePromotion = false
-        hasDeferredMaturedReminders = false
         stopClockTimer()
         if clearQueue {
             Store.clearAllItems()
@@ -7210,11 +7408,11 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
         snoozeTimer?.invalidate()
         snoozeTimer = nil
         nextSnoozeFireDate = nil
+        hasDeferredMaturedReminders = false
         stopIdleCheckTimer()
         isHidingForSnooze = false
         isVerifyingSnoozeFire = false
         isVerifyingIdlePromotion = false
-        hasDeferredMaturedReminders = false
         stopClockTimer()
         panel?.orderOut(nil)
         if clearQueue {
@@ -7242,9 +7440,11 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             dismissVisibleItems()
         } else {
             if app.processIdentifier != getpid() && currentSystemIdleSeconds() < 5.0 {
-                let pending = Store.withLock { Store.idlePendingItems(from: Store.loadQueueUnlocked()) }
-                if !pending.isEmpty {
-                    let remaining = removeIdlePendingItems(ids: Set(pending.map(\.id)))
+                let pendingReady = Store.withLock {
+                    Store.idlePendingItems(from: Store.loadQueueUnlocked()).filter { $0.kind == .ready }
+                }
+                if !pendingReady.isEmpty {
+                    let remaining = removeIdlePendingItems(ids: Set(pendingReady.map(\.id)))
                     if remaining.isEmpty && panel?.isVisible != true {
                         terminateImmediately(clearQueue: false)
                         return
@@ -7254,6 +7454,7 @@ final class AgentNotifyController: NSObject, NSApplicationDelegate {
             }
             if hasDeferredMaturedReminders {
                 hasDeferredMaturedReminders = false
+                syncBackgroundTimerActivity()
                 handleSnoozeFired()
             }
         }
